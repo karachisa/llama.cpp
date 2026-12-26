@@ -1631,7 +1631,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     const int64_t   ne20  = op->src[2]->ne[0];
     const int64_t   ne21  = op->src[2]->ne[1];
     const bool use_grp    = props_dev->has_simdgroup_reduction && ne21 >= 2 && ne20*ne21 <= 512;
-    const bool use_nsg4   = ne01 >= 512 && ne21 >= 2 && ne20*ne21 >= 16;
+    const bool use_nsg4   = ne01 >= 512 && ne01 % 32 == 0 && ne21 >= 2 && ne20*ne21 >= 16;
 
     const char * suffix = "";
 

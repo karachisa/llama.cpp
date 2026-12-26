@@ -3563,7 +3563,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
             const size_t smem = pipeline.smem;
 
-            const int max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+            const int max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) & ~31;
             GGML_ASSERT(ne02 <= max_th);
 
             GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);

@@ -387,7 +387,7 @@ struct mul_mm_id_dequant32<S0, block_q4_K, nl, dequantize_func, T0, T1> {
         const float dl1 = d   * sc1[0];
         const float ml1 = min * sc1[1];
 
-        const uint4 qs4 = *(device const uint4 *)(xb->qs + 32*chunk + 16*col);
+        const uint4 qs4 = *(device const packed_uint4 *)(xb->qs + 32*chunk + 16*col);
         FOR_UNROLL (short w = 0; w < 4; ++w) {
             const uint32_t q = qs4[w];
             const float4 qlo = float4(q & 0xFu, (q >> 8) & 0xFu, (q >> 16) & 0xFu, (q >> 24) & 0xFu);
@@ -434,8 +434,8 @@ struct mul_mm_id_dequant32<S0, block_q5_K, nl, dequantize_func, T0, T1> {
         const float dl1 = d   * sc1[0];
         const float ml1 = min * sc1[1];
 
-        const uint4 qs4 = *(device const uint4 *)(xb->qs + 32*chunk + 16*col);
-        const uint4 qh4 = *(device const uint4 *)(xb->qh + 16*col);
+        const uint4 qs4 = *(device const packed_uint4 *)(xb->qs + 32*chunk + 16*col);
+        const uint4 qh4 = *(device const packed_uint4 *)(xb->qh + 16*col);
         const short sh0 = 2*chunk;
         const short sh1 = sh0 + 1;
 
