@@ -8,6 +8,7 @@ constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
+constant short   FC_mul_mm_tiny_nsg     [[function_constant(FC_MUL_MM + 8)]];
 
 template<
     typename S0, typename block_q, short nl,
@@ -966,3 +967,178 @@ template [[host_name("kernel_mul_mm_id_iq4_nl_f16")]]  kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_iq4_xs_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half, half, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, half>;
 template [[host_name("kernel_mul_mm_id_tq2_0_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, half>;
 template [[host_name("kernel_mul_mm_id_tq1_0_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_tq1_0,   QK_NL, dequantize_tq1_0,   float, half>;
+
+//
+// split-K partial sum reduction for kernel_mul_mm_tensor / kernel_mul_mm_tensor_direct
+//
+
+kernel void kernel_mul_mm_reduce(
+        constant ggml_metal_kargs_mul_mm_reduce & args,
+        device const float * tmp,
+        device       float * dst,
+        uint tpig [[thread_position_in_grid]]) {
+    const uint64_t idx4 = (uint64_t) tpig * 4;
+    if (idx4 >= args.ne) {
+        return;
+    }
+
+    if (idx4 + 4 <= args.ne) {
+        float4 sum = float4(0.0f);
+        for (int s = 0; s < args.nsplit; ++s) {
+            sum += float4(*(device const packed_float4 *)(tmp + (uint64_t) s * args.stride + idx4));
+        }
+        *(device packed_float4 *)(dst + idx4) = packed_float4(sum);
+    } else {
+        for (uint64_t i = idx4; i < args.ne; ++i) {
+            float sum = 0.0f;
+            for (int s = 0; s < args.nsplit; ++s) {
+                sum += tmp[(uint64_t) s * args.stride + i];
+            }
+            dst[i] = sum;
+        }
+    }
+}
+
+//
+// tiny-M (ne01 <= 4, ne11 > 8) matrix-matrix multiplication
+// each simdgroup computes M dot products for one row of src1 (src0 fits in L1 cache)
+//
+
+static inline float4 load4_as_f32_aligned(device const float * p) {
+    return *(device const float4 *) p;
+}
+
+static inline float4 load4_as_f32_aligned(device const half * p) {
+    return float4(*(device const half4 *) p);
+}
+
+#if defined(GGML_METAL_HAS_BF16)
+static inline float4 load4_as_f32_aligned(device const bfloat * p) {
+    return float4(*(device const bfloat4 *) p);
+}
+#endif
+
+static inline float4 load4_as_f32(device const float * p) {
+    return float4(*(device const packed_float4 *) p);
+}
+
+static inline float4 load4_as_f32(device const half * p) {
+    return float4(*(device const packed_half4 *) p);
+}
+
+#if defined(GGML_METAL_HAS_BF16)
+static inline float4 load4_as_f32(device const bfloat * p) {
+    return float4((float) p[0], (float) p[1], (float) p[2], (float) p[3]);
+}
+#endif
+
+template<typename T0, typename T1, short M>
+kernel void kernel_mul_mm_tiny_m(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const int r1 = tgpig.x * FC_mul_mm_tiny_nsg + sgitg;
+    if (r1 >= args.ne1) {
+        return;
+    }
+
+    const int K   = args.ne00;
+    const int im  = tgpig.z;
+    const int i12 = im % FC_mul_mm_ne12;
+    const int i13 = im / FC_mul_mm_ne12;
+
+    const uint64_t offset0_base = (uint64_t)(i12 / FC_mul_mm_r2) * args.nb02 + (uint64_t)(i13 / FC_mul_mm_r3) * args.nb03;
+    const uint64_t offset1      = (uint64_t) r1 * args.nb11 + (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
+
+    device const T0 * ax[M];
+    FOR_UNROLL (short m = 0; m < M; ++m) {
+        ax[m] = (device const T0 *)(src0 + offset0_base + (uint64_t) m * args.nb01);
+    }
+    device const T1 * y = (device const T1 *)(src1 + offset1);
+
+    float sum[M];
+    FOR_UNROLL (short m = 0; m < M; ++m) {
+        sum[m] = 0.0f;
+    }
+
+    const int k4 = K / 4;
+    int i4 = tiisg;
+    if (!FC_mul_mm_bc_inp) {
+        for (; i4 + 96 < k4; i4 += 128) {
+            const float4 y0 = load4_as_f32_aligned(y + 4 * i4);
+            const float4 y1 = load4_as_f32_aligned(y + 4 * (i4 + 32));
+            const float4 y2 = load4_as_f32_aligned(y + 4 * (i4 + 64));
+            const float4 y3 = load4_as_f32_aligned(y + 4 * (i4 + 96));
+            FOR_UNROLL (short m = 0; m < M; ++m) {
+                const float4 x0 = load4_as_f32_aligned(ax[m] + 4 * i4);
+                const float4 x1 = load4_as_f32_aligned(ax[m] + 4 * (i4 + 32));
+                const float4 x2 = load4_as_f32_aligned(ax[m] + 4 * (i4 + 64));
+                const float4 x3 = load4_as_f32_aligned(ax[m] + 4 * (i4 + 96));
+                sum[m] += (dot(x0, y0) + dot(x1, y1)) + (dot(x2, y2) + dot(x3, y3));
+            }
+        }
+        for (; i4 < k4; i4 += 32) {
+            const float4 y0 = load4_as_f32_aligned(y + 4 * i4);
+            FOR_UNROLL (short m = 0; m < M; ++m) {
+                const float4 x0 = load4_as_f32_aligned(ax[m] + 4 * i4);
+                sum[m] += dot(x0, y0);
+            }
+        }
+    } else {
+        for (; i4 + 32 < k4; i4 += 64) {
+            const float4 y0 = load4_as_f32(y + 4 * i4);
+            const float4 y1 = load4_as_f32(y + 4 * (i4 + 32));
+            FOR_UNROLL (short m = 0; m < M; ++m) {
+                const float4 x0 = load4_as_f32(ax[m] + 4 * i4);
+                const float4 x1 = load4_as_f32(ax[m] + 4 * (i4 + 32));
+                sum[m] += dot(x0, y0) + dot(x1, y1);
+            }
+        }
+        for (; i4 < k4; i4 += 32) {
+            const float4 y0 = load4_as_f32(y + 4 * i4);
+            FOR_UNROLL (short m = 0; m < M; ++m) {
+                const float4 x0 = load4_as_f32(ax[m] + 4 * i4);
+                sum[m] += dot(x0, y0);
+            }
+        }
+    }
+
+    const int k_tail = k4 * 4 + tiisg;
+    if (k_tail < K) {
+        const float yv = (float) y[k_tail];
+        FOR_UNROLL (short m = 0; m < M; ++m) {
+            sum[m] += (float) ax[m][k_tail] * yv;
+        }
+    }
+
+    device float * dst_row = (device float *) dst + (uint64_t) im * args.ne1 * args.ne0 + (uint64_t) r1 * args.ne0;
+    FOR_UNROLL (short m = 0; m < M; ++m) {
+        const float s = simd_sum(sum[m]);
+        if (tiisg == 0) {
+            dst_row[m] = s;
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mm_tiny_m<float, float, 1>) mul_mm_tiny_m_t;
+
+template [[host_name("kernel_mul_mm_tiny_m_f32_f32_m1")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<float, float, 1>;
+template [[host_name("kernel_mul_mm_tiny_m_f32_f32_m2")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<float, float, 2>;
+template [[host_name("kernel_mul_mm_tiny_m_f32_f32_m3")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<float, float, 3>;
+template [[host_name("kernel_mul_mm_tiny_m_f32_f32_m4")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<float, float, 4>;
+
+template [[host_name("kernel_mul_mm_tiny_m_f16_f32_m1")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<half, float, 1>;
+template [[host_name("kernel_mul_mm_tiny_m_f16_f32_m2")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<half, float, 2>;
+template [[host_name("kernel_mul_mm_tiny_m_f16_f32_m3")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<half, float, 3>;
+template [[host_name("kernel_mul_mm_tiny_m_f16_f32_m4")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<half, float, 4>;
+
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_mul_mm_tiny_m_bf16_f32_m1")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<bfloat, float, 1>;
+template [[host_name("kernel_mul_mm_tiny_m_bf16_f32_m2")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<bfloat, float, 2>;
+template [[host_name("kernel_mul_mm_tiny_m_bf16_f32_m3")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<bfloat, float, 3>;
+template [[host_name("kernel_mul_mm_tiny_m_bf16_f32_m4")]] kernel mul_mm_tiny_m_t kernel_mul_mm_tiny_m<bfloat, float, 4>;
+#endif

@@ -9,6 +9,7 @@ constant short   FC_mul_mm_ne12         [[function_constant(FC_MUL_MM + 2)]];
 constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
+constant bool    FC_mul_mm_split_k      [[function_constant(FC_MUL_MM + 6)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 
 // each block_q contains 16*nl weights
@@ -34,10 +35,16 @@ struct mul_mm_tensor_dequant<SA, block_f8_e4m3, nl, dequantize_func, T0, T1> {
     }
 };
 
+#define N_MM_TENSOR_NK 64
+
 template<
     typename SA, typename SB,
     typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<SA>::type &),
-    typename T0, typename T1>
+    typename T0, typename T1,
+    int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y,
+    int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X,
+    int NK  = N_MM_TENSOR_NK,
+    int NSG = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>
 kernel void kernel_mul_mm_tensor(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * srcA,
@@ -61,17 +68,19 @@ kernel void kernel_mul_mm_tensor(
     const int M = args.ne0;
     const int N = args.ne1;
 
-    // Batch dimension handling
-    const int im = tgpig.z;
+    // Batch and split-K dimension handling (K-partition-major for L2 reuse)
+    const int batch = FC_mul_mm_ne12 * FC_mul_mm_ne13;
+    const int im    = FC_mul_mm_split_k ? (tgpig.z % batch) : tgpig.z;
+    const int split = FC_mul_mm_split_k ? (tgpig.z / batch) : 0;
+
+    const int k_begin = FC_mul_mm_split_k ? (split * args.nk) : 0;
+    const int k_end   = FC_mul_mm_split_k ? min(K, k_begin + args.nk) : K;
+
     const int i12 = im % FC_mul_mm_ne12;
     const int i13 = im / FC_mul_mm_ne12;
 
     // Batch offsets for srcA and srcB
     const uint64_t offset0 = (i12/FC_mul_mm_r2)*args.nb02 + (i13/FC_mul_mm_r3)*args.nb03;
-
-    // Tile dimensions
-    constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
-    constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
 
     // Tile offsets in output matrix
     const int ra = tgpig.y * NRA;
@@ -81,8 +90,9 @@ kernel void kernel_mul_mm_tensor(
     threadgroup SA * sa = (threadgroup SA *)(shmem);
 
     // Work-item count for A loading
-    constexpr int A_WORK_ITEMS = NRA * N_MM_NK;
-    constexpr int NUM_THREADS = N_SIMDWIDTH * N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
+    constexpr int N_NK_CHUNKS = NK / 16;
+    constexpr int A_WORK_ITEMS = NRA * N_NK_CHUNKS;
+    constexpr int NUM_THREADS = N_SIMDWIDTH * NSG;
 
 #if defined(GGML_METAL_HAS_BF16)
     constexpr bool use_lut = is_same<block_q, block_f8_e4m3>::value && (is_same<SA, half>::value || is_same<SA, bfloat>::value);
@@ -90,7 +100,7 @@ kernel void kernel_mul_mm_tensor(
     constexpr bool use_lut = is_same<SA, half>::value && is_same<block_q, block_f8_e4m3>::value;
 #endif
 
-    threadgroup SA * lut = (threadgroup SA *)(shmem + NRA*N_MM_NK_TOTAL*sizeof(SA));
+    threadgroup SA * lut = (threadgroup SA *)(shmem + NRA*NK*sizeof(SA));
     if (use_lut) {
         for (int i = tiitg; i < 256; i += NUM_THREADS) {
             lut[i] = (SA) f8_e4m3_to_fp32(i);
@@ -99,7 +109,7 @@ kernel void kernel_mul_mm_tensor(
     }
 
     // tA wraps threadgroup memory
-    auto tA = tensor(sa, dextents<int32_t, 2>(N_MM_NK_TOTAL, NRA));
+    auto tA = tensor(sa, dextents<int32_t, 2>(NK, NRA));
 
     // tB wraps device memory directly
     device T1 * ptrB = (device T1 *)(srcB + args.nb12*i12 + args.nb13*i13);
@@ -108,27 +118,27 @@ kernel void kernel_mul_mm_tensor(
 
     // Configure matmul operation
     // note: K is dynamic_extent (clamped to the valid range in PHASE 2), since a static
-    //       N_MM_NK_TOTAL K tile would read src1 out of bounds when K % N_MM_NK_TOTAL != 0
+    //       NK K tile would read src1 out of bounds when K % NK != 0
     // ref: https://github.com/ggml-org/llama.cpp/pull/27064
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(
             NRB, NRA, static_cast<int>(dynamic_extent), false, true, true,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
+        execution_simdgroups<NSG>> mm;
 
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
 
     // Accumulate partial results over K dimension
-    for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
+    for (int loop_k = k_begin; loop_k < k_end; loop_k += NK) {
         // === PHASE 1: Dequantization of A into threadgroup memory ===
         for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
-            const int row = work / N_MM_NK;
-            const int k_chunk = work % N_MM_NK;
+            const int row = work / N_NK_CHUNKS;
+            const int k_chunk = work % N_NK_CHUNKS;
             const int k_pos = loop_k + k_chunk * 16;
             const short k_base = k_chunk * 16;
 
-            // Bounds check: skip device read if row is out of matrix bounds
-            if (ra + row < M) {
+            // Bounds check: skip device read if row or K chunk is out of matrix bounds
+            if (ra + row < M && k_pos < k_end) {
                 if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
                     // Element-wise reads when K is not aligned (nb01 not aligned for half4x4/float4x4).
                     // MSL spec Table 2.5: half4x4 requires 8-byte alignment. When K is odd,
@@ -137,7 +147,7 @@ kernel void kernel_mul_mm_tensor(
                     device const T0 * row_ptr = (device const T0 *)(srcA + args.nb01 * (ra + row) + offset0);
 
                     FOR_UNROLL (short i = 0; i < 16; i++) {
-                        sa[row * N_MM_NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? (SA) row_ptr[k_pos + i] : (SA)0;
+                        sa[row * NK + (k_base + i)] = (k_pos + i < k_end) ? (SA) row_ptr[k_pos + i] : (SA)0;
                     }
                 } else {
                     const int block_idx = k_pos / (16 * nl);
@@ -148,16 +158,26 @@ kernel void kernel_mul_mm_tensor(
                     SA_4x4 temp_a;
                     mul_mm_tensor_dequant<SA, block_q, nl, dequantize_func, T0, T1>::apply(row_ptr + block_idx, il, temp_a, lut);
 
-                    FOR_UNROLL (short i = 0; i < 16; i++) {
-                        // Zero-pad A for K positions beyond valid range (handles partial K iterations)
-                        sa[row * N_MM_NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? temp_a[i/4][i%4] : (SA)0;
+                    if (!FC_mul_mm_bc_inp && k_pos + 16 <= k_end) {
+                        threadgroup vec<SA, 4> * dst4 = (threadgroup vec<SA, 4> *)(sa + row * NK + k_base);
+                        dst4[0] = temp_a[0];
+                        dst4[1] = temp_a[1];
+                        dst4[2] = temp_a[2];
+                        dst4[3] = temp_a[3];
+                    } else {
+                        FOR_UNROLL (short i = 0; i < 16; i++) {
+                            // Zero-pad A for K positions beyond valid range (handles partial K iterations)
+                            sa[row * NK + (k_base + i)] = (k_pos + i < k_end) ? temp_a[i/4][i%4] : (SA)0;
+                        }
                     }
                 }
             } else {
-                // Zero-pad rows beyond matrix bounds
-                FOR_UNROLL (short i = 0; i < 16; i++) {
-                    sa[row * N_MM_NK_TOTAL + (k_base + i)] = (SA)0;
-                }
+                // Zero-pad rows/K beyond matrix bounds
+                threadgroup vec<SA, 4> * dst4 = (threadgroup vec<SA, 4> *)(sa + row * NK + k_base);
+                dst4[0] = vec<SA, 4>(0);
+                dst4[1] = vec<SA, 4>(0);
+                dst4[2] = vec<SA, 4>(0);
+                dst4[3] = vec<SA, 4>(0);
             }
         }
 
@@ -166,9 +186,9 @@ kernel void kernel_mul_mm_tensor(
         // === PHASE 2: Tensor matmul ===
         // Clamp the K extent of both operand tensors to the remaining valid K range so
         // the dynamic-K op never reads past the K extent of src1 (or the staged A tile).
-        const int kExt = min(N_MM_NK_TOTAL, K - loop_k);
+        const int kExt = min(NK, k_end - loop_k);
 
-        auto tAv = tensor(sa, dextents<int32_t, 2>(kExt, NRA), array<int, 2>({1, N_MM_NK_TOTAL}));
+        auto tAv = tensor(sa, dextents<int32_t, 2>(kExt, NRA), array<int, 2>({1, NK}));
         auto tBv = tensor(ptrB + loop_k + rb * strideB, dextents<int32_t, 2>(kExt, N - rb), array<int, 2>({1, strideB}));
 
         mm.run(tBv, tAv, cT);
@@ -176,20 +196,25 @@ kernel void kernel_mul_mm_tensor(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Store result tile to output matrix (with batch offset)
+    // Store result tile to output matrix (with batch and optional split-K offset)
     // a slice is not used because its byte offset is int32 and wraps at 2 GiB
     // ref: https://github.com/ggml-org/llama.cpp/pull/28748
     const int tileM = min(NRA, M - ra);
     const int tileN = min(NRB, N - rb);
 
-    device float * dstTile = (device float *)dst + (uint64_t) im * N * M + (uint64_t) rb * M + ra;
+    const uint64_t split_off = FC_mul_mm_split_k ? (uint64_t) split * args.stride : 0;
+    device float * dstTile = (device float *)dst + split_off + (uint64_t) im * N * M + (uint64_t) rb * M + ra;
 
     auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
     cT.store(tD);
 }
 
 // src0 is already stored in the operand type, so the A operand can wrap device memory directly
-template<typename SA, typename T1>
+template<
+    typename SA, typename T1,
+    int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y,
+    int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X,
+    int NSG = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>
 kernel void kernel_mul_mm_tensor_direct(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * srcA,
@@ -200,14 +225,18 @@ kernel void kernel_mul_mm_tensor_direct(
     const int M = args.ne0;
     const int N = args.ne1;
 
-    const int im  = tgpig.z;
+    const int batch = FC_mul_mm_ne12 * FC_mul_mm_ne13;
+    const int im    = FC_mul_mm_split_k ? (tgpig.z % batch) : tgpig.z;
+    const int split = FC_mul_mm_split_k ? (tgpig.z / batch) : 0;
+
+    const int k_begin = FC_mul_mm_split_k ? (split * args.nk) : 0;
+    const int k_end   = FC_mul_mm_split_k ? min(K, k_begin + args.nk) : K;
+    const int k_len   = k_end - k_begin;
+
     const int i12 = im % FC_mul_mm_ne12;
     const int i13 = im / FC_mul_mm_ne12;
 
     const uint64_t offset0 = (i12/FC_mul_mm_r2)*args.nb02 + (i13/FC_mul_mm_r3)*args.nb03;
-
-    constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
-    constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
 
     const int ra = tgpig.y * NRA;
     const int rb = tgpig.x * NRB;
@@ -219,26 +248,27 @@ kernel void kernel_mul_mm_tensor_direct(
     const int strideA = args.nb01 / sizeof(SA);
     const int strideB = args.nb11 / sizeof(T1);
 
-    auto tA = tensor((device SA *)(srcA + offset0 + (uint64_t) ra * args.nb01),
-                     dextents<int32_t, 2>(K, tileM), array<int, 2>({1, strideA}));
+    auto tA = tensor((device SA *)(srcA + offset0 + (uint64_t) ra * args.nb01) + k_begin,
+                     dextents<int32_t, 2>(k_len, tileM), array<int, 2>({1, strideA}));
 
-    auto tB = tensor((device T1 *)(srcB + args.nb12*i12 + args.nb13*i13 + (uint64_t) rb * args.nb11),
-                     dextents<int32_t, 2>(K, tileN), array<int, 2>({1, strideB}));
+    auto tB = tensor((device T1 *)(srcB + args.nb12*i12 + args.nb13*i13 + (uint64_t) rb * args.nb11) + k_begin,
+                     dextents<int32_t, 2>(k_len, tileN), array<int, 2>({1, strideB}));
 
     // note: K is dynamic_extent, the op reads it from the operand extents
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(
             NRB, NRA, static_cast<int>(dynamic_extent), false, true, true,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
+        execution_simdgroups<NSG>> mm;
 
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
 
     mm.run(tB, tA, cT);
 
     // a slice is not used because its byte offset is int32 and wraps at 2 GiB
     // ref: https://github.com/ggml-org/llama.cpp/pull/28748
-    device float * dstTile = (device float *)dst + (uint64_t) im * N * M + (uint64_t) rb * M + ra;
+    const uint64_t split_off = FC_mul_mm_split_k ? (uint64_t) split * args.stride : 0;
+    device float * dstTile = (device float *)dst + split_off + (uint64_t) im * N * M + (uint64_t) rb * M + ra;
 
     auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
     cT.store(tD);
@@ -564,6 +594,18 @@ typedef decltype(kernel_mul_mm_tensor_direct<bfloat, bfloat>) mul_mm_tensor_dire
 
 template [[host_name("kernel_mul_mm_tensor_direct_bf16_f32")]] kernel mul_mm_tensor_direct_bf16_f32_t kernel_mul_mm_tensor_direct<bfloat, float>;
 template [[host_name("kernel_mul_mm_tensor_direct_bf16_bf16")]] kernel mul_mm_tensor_direct_bf16_bf16_t kernel_mul_mm_tensor_direct<bfloat, bfloat>;
+#endif
+
+// 64x64 small-N tile variants for underfilled small-M / narrow-N grids
+template [[host_name("kernel_mul_mm_tensor_64x64_f32_f32")]]           kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, float4x4,   1, dequantize_f32,  float, float, 64, 64, N_MM_TENSOR_NK, 4>;
+template [[host_name("kernel_mul_mm_tensor_64x64_f16_f32")]]           kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, half4x4,    1, dequantize_f16,  half,  float, 64, 64, N_MM_TENSOR_NK, 4>;
+template [[host_name("kernel_mul_mm_tensor_64x64_q8_0_f32")]]          kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q8_0, 2, dequantize_q8_0, float, float, 64, 64, N_MM_TENSOR_NK, 4>;
+template [[host_name("kernel_mul_mm_tensor_64x64_q4_K_f32")]]          kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q4_K, QK_NL, dequantize_q4_K, float, float, 64, 64, N_MM_TENSOR_NK, 4>;
+template [[host_name("kernel_mul_mm_tensor_direct_64x64_f16_f32")]]    kernel mul_mm_tensor_direct_f16_f32_t kernel_mul_mm_tensor_direct<half, float, 64, 64, 4>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_mul_mm_tensor_64x64_f32_f32_prec_bf16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<bfloat, bfloat, float4x4,   1, dequantize_f32,  float,  float, 64, 64, N_MM_TENSOR_NK, 4>;
+template [[host_name("kernel_mul_mm_tensor_64x64_bf16_f32")]]          kernel mul_mm_tensor_t kernel_mul_mm_tensor<bfloat, bfloat, bfloat4x4, 1, dequantize_bf16, bfloat, float, 64, 64, N_MM_TENSOR_NK, 4>;
+template [[host_name("kernel_mul_mm_tensor_direct_64x64_bf16_f32")]]   kernel mul_mm_tensor_direct_bf16_f32_t kernel_mul_mm_tensor_direct<bfloat, float, 64, 64, 4>;
 #endif
 
 //
