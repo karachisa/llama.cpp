@@ -272,10 +272,16 @@ kernel void kernel_flash_attn_ext_vec(
             // load the KV row indices for the current block into shared memory
             // note: with kv_rows the pad buffer holds the gathered rows in column order, so no list is needed
             if (FC_flash_attn_ext_vec_has_sparse || (FC_flash_attn_ext_vec_has_rows && !use_pad)) {
+                int r_max = -1;
                 FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
                     const short i = ii*NW + tiisg;
+                    const int idx_val = FC_flash_attn_ext_vec_has_rows ? rows_list[ic + i] : pidx[ic + i];
 
-                    spidx[i] = FC_flash_attn_ext_vec_has_rows ? rows_list[ic + i] : pidx[ic + i];
+                    spidx[i] = idx_val;
+                    r_max = max(r_max, idx_val);
+                }
+                if (FC_flash_attn_ext_vec_has_rows && simd_max(r_max) < 0) {
+                    continue;
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }

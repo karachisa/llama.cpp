@@ -2044,6 +2044,60 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
                 (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32) &&
                 (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
+        case GGML_OP_CUSTOM:
+            {
+                const char * id = ggml_internal_op_id(op);
+                if (id == NULL || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+                    return false;
+                }
+                if (!has_simdgroup_reduction) {
+                    return false;
+                }
+                if (op->src[0] == NULL || op->src[0]->type != GGML_TYPE_I32) {
+                    return false;
+                }
+                if (op->src[1] != NULL && op->src[1]->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                if (op->src[2] != NULL && op->src[2]->type != GGML_TYPE_I32) {
+                    return false;
+                }
+                if (op->src[3] != NULL && op->src[3]->type != GGML_TYPE_I32) {
+                    return false;
+                }
+                if (op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                if (op->nb[0] != ggml_type_size(op->type)) {
+                    return false;
+                }
+                const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                if (n_group < 1 || n_group > 32) {
+                    return false;
+                }
+                if (n_group == 1) {
+                    const size_t n_top_u = op->src[0]->ne[0] > 0 ? (size_t) op->src[0]->ne[0] : 1;
+                    if (GGML_PAD(n_top_u * sizeof(int32_t), 16) > dev->props.max_theadgroup_memory_size) {
+                        return false;
+                    }
+                    const int64_t n_blk   = op->src[2] ? op->src[2]->ne[0] : 1;
+                    const int64_t n_extra = op->src[3] ? op->src[3]->ne[0] : 0;
+                    if (op->ne[0] < op->src[0]->ne[0] * n_blk + n_extra) {
+                        return false;
+                    }
+                } else {
+                    const int32_t n_kv   = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+                    const int64_t n_pick = op->src[2] ? op->src[2]->ne[1] : op->src[1] ? op->src[1]->ne[0] : n_kv;
+                    if (n_pick > 0 && n_pick <= OP_TOP_K_ROWS_SMEM_MAX_PICK) {
+                        // account for dynamic shmem + static threadgroup uint sh_sg_count[8]
+                        const size_t smem = GGML_PAD((size_t) n_pick * sizeof(uint32_t), 16) + 8 * sizeof(uint32_t);
+                        if (smem > dev->props.max_theadgroup_memory_size) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
         case GGML_OP_SSM_SCAN:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:
