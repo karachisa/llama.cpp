@@ -3017,6 +3017,10 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
 }
 
 static bool ggml_metal_op_mul_mat_use_tiny_m(const ggml_tensor * op, const ggml_metal_device_props * props_dev) {
+    if (!props_dev || !props_dev->has_simdgroup_reduction) {
+        return false;
+    }
+
     const ggml_type t0 = op->src[0]->type;
     const ggml_type t1 = op->src[1]->type;
     const bool t0_ok = (t0 == GGML_TYPE_F32 || t0 == GGML_TYPE_F16 || (t0 == GGML_TYPE_BF16 && props_dev->has_bfloat));
@@ -3065,7 +3069,7 @@ static void ggml_metal_op_mul_mat_split_cfg(
     *out_nk      = 0;
     *out_small_n = false;
 
-    if (!props_dev || !props_dev->has_tensor || !props_dev->has_simdgroup_mm) {
+    if (!props_dev || !props_dev->has_tensor || !props_dev->has_simdgroup_mm || ggml_is_empty(op)) {
         return;
     }
 
@@ -3114,7 +3118,7 @@ static void ggml_metal_op_mul_mat_split_cfg(
     const int64_t nrb      = small_n ? 64 : 128;
     const int64_t base_tgs = ((M + nra - 1) / nra) * ((N + nrb - 1) / nrb) * batch;
 
-    if (base_tgs > target_tgs / 2) {
+    if (base_tgs <= 0 || base_tgs > target_tgs / 2) {
         return;
     }
 
