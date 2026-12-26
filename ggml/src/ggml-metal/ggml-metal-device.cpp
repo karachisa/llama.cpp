@@ -1547,8 +1547,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(g
         ggml_metal_cv_free(cv);
     }
 
-    // per expert: entry count + base offset, followed by the staging of the ids of ntg tokens
-    res.smem = 2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t);
+    // per expert: atomic count + atomic base offset, plus per-simdgroup prefix sums (up to 32 SGs)
+    res.smem = (2*(size_t) ne02 + 64)*sizeof(uint32_t);
     res.smem = GGML_PAD(res.smem, 16);
 
     return res;
@@ -1578,11 +1578,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
 
-    const bool bc_inp = op->src[0]->ne[0] % 32 != 0 ||
+    const bool use_tensor = props_dev->has_tensor && !prec_f32;
+
+    const int64_t k_align = use_tensor ? 64 : 32;
+    const bool bc_inp = op->src[0]->ne[0] % k_align != 0 ||
         !ggml_metal_mul_mm_is_aligned(op->src[0]) ||
         !ggml_metal_mul_mm_is_aligned(op->src[1]);
-
-    const bool use_tensor = props_dev->has_tensor && !prec_f32;
 
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
@@ -1600,7 +1601,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         ggml_metal_cv_free(cv);
     }
 
-    res.smem = prec_f32 ? 12288 : 8192;
+    if (use_tensor) {
+        // Single-buffered sa only: NR0(64) * NK_PAD(72) * 2 bytes = 9216 (+ 256*2 LUT for f8_e4m3)
+        res.smem = 64*72*2 + (tsrc0 == GGML_TYPE_F8_E4M3 ? 256*2 : 0);
+    } else {
+        res.smem = prec_f32 ? 12288 : 8192;
+    }
 
     return res;
 }
@@ -1618,8 +1624,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
 
     size_t smem = 0; // shared memory
 
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
+
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
+    const int64_t   ne20  = op->src[2]->ne[0];
+    const int64_t   ne21  = op->src[2]->ne[1];
+    const bool use_grp    = props_dev->has_simdgroup_reduction && ne21 >= 2 && ne20*ne21 <= 512;
+    const bool use_nsg4   = ne01 >= 512 && ne21 >= 2 && ne20*ne21 >= 16;
 
     const char * suffix = "";
 
@@ -1701,7 +1713,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q4_K:
             {
-                nsg = N_SG_Q4_K;
+                nsg = use_nsg4 ? 4 : N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
                 if (ne00 <= N_R0_ID_SHORT_MAX) {
                     suffix = "_r4";
@@ -1710,7 +1722,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q5_K:
             {
-                nsg = N_SG_Q5_K;
+                nsg = use_nsg4 ? 4 : N_SG_Q5_K;
                 nr0 = N_R0_ID_Q5_K;
                 if (ne00 == 512) {
                     // rows of 2 super-blocks leave half of the lanes idle: two row groups a simdgroup
@@ -1720,7 +1732,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q6_K:
             {
-                nsg = N_SG_Q6_K;
+                nsg = use_nsg4 ? 4 : N_SG_Q6_K;
                 nr0 = N_R0_Q6_K;
                 if (ne00 <= N_R0_ID_SHORT_MAX) {
                     suffix = "_r4";
@@ -1820,6 +1832,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nsg = N_SG_IQ4_XS;
                 nr0 = N_R0_ID_IQ4_XS;
                 smem = 32*sizeof(float);
+                if (use_grp) {
+                    suffix = "_grp";
+                }
             } break;
         case GGML_TYPE_TQ2_0:
             {

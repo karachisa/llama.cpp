@@ -276,138 +276,93 @@ kernel void kernel_mul_mm_id_map0(
         device        char * hids,
         threadgroup   char * shmem [[threadgroup(0)]],
         ushort tpitg[[thread_position_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort   ntg[[threads_per_threadgroup]]) {
-    const short ide = tpitg; // expert id
+    // per expert: atomic count + atomic base offset, followed by per-simdgroup prefix sums
+    threadgroup atomic_uint * cnt  = (threadgroup atomic_uint *) (shmem);
+    threadgroup atomic_uint * bas  = cnt + FC_mul_mm_id_map0_ne02;
+    threadgroup uint32_t    * sg_b = (threadgroup uint32_t *) (bas + FC_mul_mm_id_map0_ne02);
+    threadgroup uint32_t    * sg_t = sg_b + 32;
 
-    // per expert: entry count (pass 1), replaced by the base offset of the slice (pass 2)
-    threadgroup uint32_t * cnt = (threadgroup uint32_t *) (shmem);
-    threadgroup uint32_t * bas = cnt + FC_mul_mm_id_map0_ne02;
-
-    // staging of the ids of ntg tokens
-    threadgroup uint16_t * sids = (threadgroup uint16_t *) (bas + FC_mul_mm_id_map0_ne02);
-
-    // pass 1: count the entries of this expert - every occurrence of this expert within the
-    // ids is an entry (duplicate ids produce multiple entries for the same token)
-    uint32_t n_all = 0;
-
-    for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
-        if (i21 + tpitg < args.ne21) {
-            device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
-
-            // 0xFFFF marks a skipped slot, it never matches an expert since ne02 fits in a threadgroup
-            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
-                const int32_t id = src2_i32[i20];
-                sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) id;
-            }
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (short t = 0; t < ntg; t++) {
-            if (i21 + t >= args.ne21) {
-                break;
-            }
-
-            threadgroup const uint16_t * sids_t = sids + t*ne20;
-
-            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
-                n_all += sids_t[i20] == ide;
-            }
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tpitg < FC_mul_mm_id_map0_ne02) {
+        atomic_store_explicit(&cnt[tpitg], 0u, memory_order_relaxed);
     }
-
-    cnt[ide] = n_all;
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // exclusive prefix sum over the counts: the entries of this expert start at bas[ide] -
-    // every slice is padded by one entry for the uniform dummy store of pass 2 - and emit the
-    // entry tile descriptors of kernel_mul_mm_id: (expert, first entry, valid rows) per tile
-    if (tpitg == 0) {
-        constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+    // pass 1: histogram counts per expert using threadgroup atomics
+    const int n_rows = args.ne21 * ne20;
+    for (int idx = tpitg; idx < n_rows; idx += ntg) {
+        const int t = idx / ne20;
+        const int u = idx % ne20;
+        const int32_t id = ((device const int32_t *) (src2 + t * args.nb21))[u];
+        if (id >= 0 && id < FC_mul_mm_id_map0_ne02) {
+            atomic_fetch_add_explicit(&cnt[id], 1u, memory_order_relaxed);
+        }
+    }
 
-        uint32_t base = 0;
-        uint32_t tile = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // parallel exclusive prefix sum over counts and tile counts, then emit tile descriptors
+    constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+
+    const uint32_t n       = (tpitg < FC_mul_mm_id_map0_ne02) ? atomic_load_explicit(&cnt[tpitg], memory_order_relaxed) : 0u;
+    const uint32_t n_tiles = (n + NTILE - 1) / NTILE;
+
+    const uint32_t b_in_sg = simd_prefix_exclusive_sum(n);
+    const uint32_t t_in_sg = simd_prefix_exclusive_sum(n_tiles);
+
+    if (tiisg == 31) {
+        sg_b[sgitg] = b_in_sg + n;
+        sg_t[sgitg] = t_in_sg + n_tiles;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ushort nsg = ntg / 32;
+    if (sgitg == 0) {
+        const uint32_t sb_val = (tiisg < nsg) ? sg_b[tiisg] : 0u;
+        const uint32_t st_val = (tiisg < nsg) ? sg_t[tiisg] : 0u;
+        const uint32_t sb_pre = simd_prefix_exclusive_sum(sb_val);
+        const uint32_t st_pre = simd_prefix_exclusive_sum(st_val);
+        if (tiisg < nsg) {
+            sg_b[tiisg] = sb_pre;
+            sg_t[tiisg] = st_pre;
+        }
+        if (tiisg == nsg - 1) {
+            ((device uint32_t *) (htpe))[0] = st_pre + st_val;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tpitg < FC_mul_mm_id_map0_ne02) {
+        const uint32_t base = sg_b[sgitg] + b_in_sg;
+        const uint32_t t0   = sg_t[sgitg] + t_in_sg;
+
+        atomic_store_explicit(&bas[tpitg], base, memory_order_relaxed);
 
         device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
-
-        for (int e = 0; e < FC_mul_mm_id_map0_ne02; ++e) {
-            const uint32_t n = cnt[e];
-
-            bas[e] = base;
-
-            for (uint32_t k = 0; k < n; k += NTILE) {
-                tpe_u32[1 + 3*tile    ] = e;
-                tpe_u32[1 + 3*tile + 1] = base + k;
-                tpe_u32[1 + 3*tile + 2] = n - k < NTILE ? n - k : NTILE;
-
-                tile++;
-            }
-
-            base += n + 1;
+        for (uint32_t k = 0, tile = t0; k < n; k += NTILE, ++tile) {
+            tpe_u32[1 + 3*tile    ] = tpitg;
+            tpe_u32[1 + 3*tile + 1] = base + k;
+            tpe_u32[1 + 3*tile + 2] = (n - k < NTILE) ? (n - k) : NTILE;
         }
-
-        tpe_u32[0] = tile;
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // pass 2: write the entries of this expert into its slice of the compact list
+    // pass 2: scatter entries into each expert's compact slice
     device int32_t * ids_i32 = (device int32_t *) (hids);
-
-    uint32_t ient = bas[ide];
-
-    for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
-        if (i21 + tpitg < args.ne21) {
-            device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
-
-            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
-                sids[tpitg*ne20 + i20] = src2_i32[i20];
-            }
+    for (int idx = tpitg; idx < n_rows; idx += ntg) {
+        const int t = idx / ne20;
+        const int u = idx % ne20;
+        const int32_t id = ((device const int32_t *) (src2 + t * args.nb21))[u];
+        if (id >= 0 && id < FC_mul_mm_id_map0_ne02) {
+            const uint32_t pos = atomic_fetch_add_explicit(&bas[id], 1u, memory_order_relaxed);
+            ids_i32[pos] = idx;
         }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (short t = 0; t < ntg; t++) {
-            if (i21 + t >= args.ne21) {
-                break;
-            }
-
-            threadgroup const uint16_t * sids_t = sids + t*ne20;
-
-            short first = -1;
-            short n_ents = 0;
-
-            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
-                const short hit = sids_t[i20] == ide;
-
-                first = hit && first < 0 ? i20 : first;
-                n_ents += hit;
-            }
-
-            // one store per token for every thread, regardless of the match - conditional
-            // stores of the divergent lanes are very slow - the dummy value of the tokens
-            // without a match lands on the padding slot of this slice and is never read
-            ids_i32[ient] = first >= 0 ? (i21 + t)*ne20 + first : 0;
-
-            if (n_ents > 1) {
-                // duplicate ids: the remaining matches of this token
-                short j = 1;
-
-                FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
-                    if (sids_t[i20] == ide && i20 != first) {
-                        ids_i32[ient + j] = (i21 + t)*ne20 + i20;
-                        j += 1;
-                    }
-                }
-            }
-
-            ient += n_ents;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -417,21 +372,31 @@ kernel void kernel_mul_mm_id_zero(
         device const char * src2,
         device       char * dst,
         uint3   tgpig[[threadgroup_position_in_grid]],
-        ushort3 tpitg[[thread_position_in_threadgroup]],
-        ushort3   ntg[[threads_per_threadgroup]]) {
-    const int i20 = tgpig.x; // slot
-    const int i21 = tgpig.y; // token
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    const int total = args.ne20 * args.ne21;
+    const int base  = (int) tgpig.x * 32;
+    const int idx   = base + tiisg;
 
-    const int32_t id = ((device const int32_t *) (src2 + i21*args.nb21))[i20];
-
-    if (id != -1) {
-        return;
+    bool is_skip = false;
+    if (idx < total) {
+        const int i21 = idx / args.ne20;
+        const int i20 = idx % args.ne20;
+        is_skip = ((device const int32_t *) (src2 + i21*args.nb21))[i20] == -1;
     }
 
-    device float * dst_row = (device float *) (dst + i20*args.nb1 + i21*args.nb2);
+    uint32_t mask = (uint32_t)(simd_vote::vote_t) simd_ballot(is_skip);
+    while (mask != 0) {
+        const short bit = ctz(mask);
+        mask &= mask - 1;
 
-    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
-        dst_row[i0] = 0.0f;
+        const int sidx = base + bit;
+        const int i21  = sidx / args.ne20;
+        const int i20  = sidx % args.ne20;
+
+        device float * dst_row = (device float *) (dst + i20*args.nb1 + i21*args.nb2);
+        for (int i0 = tiisg; i0 < args.ne0; i0 += 32) {
+            dst_row[i0] = 0.0f;
+        }
     }
 }
 

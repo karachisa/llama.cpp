@@ -3563,9 +3563,12 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
             const size_t smem = pipeline.smem;
 
-            GGML_ASSERT(ne02 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+            const int max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+            GGML_ASSERT(ne02 <= max_th);
 
             GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+
+            const int ntg = std::min(max_th, std::max(256, (int) GGML_PAD(ne02, 32)));
 
             ggml_metal_encoder_set_pipeline(enc, pipeline);
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -3575,13 +3578,15 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ntg, 1, 1);
         }
 
         // zero the rows that no expert owns - disjoint from what kernel_mul_mm_id writes
         {
             ggml_metal_kargs_mul_mm_id_zero args = {
                 /*.ne0  =*/ ne0,
+                /*.ne20 =*/ ne20,
+                /*.ne21 =*/ ne21,
                 /*.nb1  =*/ nb1,
                 /*.nb2  =*/ nb2,
                 /*.nb21 =*/ nb21,
@@ -3594,7 +3599,10 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_dst,  2);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, ne20, ne21, 1, 32, 1, 1);
+            const int n_total = ne20*ne21;
+            if (n_total > 0) {
+                ggml_metal_encoder_dispatch_threadgroups(enc, (n_total + 31)/32, 1, 1, 32, 1, 1);
+            }
         }
 
         // this barrier is always needed because the next kernel has to wait for the id maps to be computed
