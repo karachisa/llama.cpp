@@ -813,6 +813,53 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_tensor(ggml_metal_library_t lib, const ggml_tensor * op, int nsg) {
+    char base[256];
+    char name[256];
+
+    const int  ne20   = op->src[2]->ne[0]; // S_v (64 or 128)
+    const bool replay = op->src[6] != nullptr;
+
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[5]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->ne[0] == ne20 * op->src[2]->ne[1]);
+    GGML_ASSERT(ne20 == 64 || ne20 == 128);
+    GGML_ASSERT(nsg == 8);
+
+    const uint32_t fail_bit = 1u << ((ne20 == 128 ? 2 : 0) | (replay ? 1 : 0));
+    if (ggml_metal_library_is_gdn_tensor_failed(lib, fail_bit)) {
+        return {};
+    }
+
+    snprintf(base, 256, "kernel_gated_delta_net_tensor_%s_d%d_nsg%d", ggml_type_name(op->src[0]->type), ne20, nsg);
+    snprintf(name, 256, "%s_rep=%d", base, replay ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        if (!ggml_metal_library_has_kernel(lib, base)) {
+            ggml_metal_library_mark_gdn_tensor_failed(lib, fail_bit);
+            return {};
+        }
+
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool(cv, replay, FC_GATED_DELTA_NET + 3);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+
+        if (!res.pipeline) {
+            ggml_metal_library_mark_gdn_tensor_failed(lib, fail_bit);
+            return {};
+        }
+    }
+
+    res.nsg = nsg;
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];

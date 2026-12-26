@@ -103,6 +103,10 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     return pipeline.pipeline->obj.maxTotalThreadsPerThreadgroup;
 }
 
+int ggml_metal_pipeline_thread_execution_width(struct ggml_metal_pipeline_with_params pipeline) {
+    return pipeline.pipeline->obj.threadExecutionWidth;
+}
+
 //
 // MTLLibrary collection (one library per op-source, compiled separately)
 //
@@ -145,6 +149,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(SSM,             ssm)            \
     X(WKV,             wkv)            \
     X(GATED_DELTA_NET, gated_delta_net)\
+    X(GATED_DELTA_NET_TENSOR, gated_delta_net_tensor) \
     X(SOLVE_TRI,       solve_tri)      \
     X(ROPE,            rope)           \
     X(CONV,            conv)           \
@@ -185,6 +190,7 @@ struct ggml_metal_library {
 
     ggml_metal_device_t dev;
     ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
+    atomic_uint gdn_tensor_failed;    // bitmask of optional gated_delta_net_tensor variants that failed/missing
 
     NSLock * lock;
 };
@@ -345,7 +351,9 @@ static bool ggml_metal_library_compile_all(
             NSString * src = source_for_kind(kind, &error);
             if (!src) {
                 err_per_lib[kind] = [error retain];
-                atomic_store(&any_failure, true);
+                if (kind != GGML_METAL_LIB_GATED_DELTA_NET_TENSOR) {
+                    atomic_store(&any_failure, true);
+                }
                 return;
             }
 
@@ -371,7 +379,10 @@ static bool ggml_metal_library_compile_all(
             t_per_lib[kind] = ggml_time_us() - t0;
 
             if (!lib) {
-                atomic_store(&any_failure, true);
+                // optional Metal 4 kernel: degrade gracefully to scalar gated_delta_net if unsupported
+                if (kind != GGML_METAL_LIB_GATED_DELTA_NET_TENSOR) {
+                    atomic_store(&any_failure, true);
+                }
                 return;
             }
 
@@ -386,13 +397,23 @@ static bool ggml_metal_library_compile_all(
     if (ok) {
         const int64_t t_total = ggml_time_us() - t_start;
         int64_t t_max = 0;
+        int n_loaded = 0;
         for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
+            if (err_per_lib[kind] || !res->objs[kind]) {
+                GGML_LOG_WARN("%s: optional '%s' library unavailable, falling back%s%s\n", __func__,
+                              k_lib_names[kind],
+                              err_per_lib[kind] ? ": " : "",
+                              err_per_lib[kind] ? [[err_per_lib[kind] description] UTF8String] : "");
+                [err_per_lib[kind] release];
+                continue;
+            }
+            n_loaded++;
             GGML_LOG_DEBUG("%s: compiled '%s' library in %.3f sec\n",
                            __func__, k_lib_names[kind], t_per_lib[kind] / 1e6);
             if (t_per_lib[kind] > t_max) t_max = t_per_lib[kind];
         }
         GGML_LOG_INFO("%s: loaded %d libraries from %s in %.3f sec (max single = %.3f sec)\n",
-                      __func__, GGML_METAL_LIB_COUNT, origin, t_total / 1e6, t_max / 1e6);
+                      __func__, n_loaded, origin, t_total / 1e6, t_max / 1e6);
 
         ggml_metal_library_build_index(res);
     } else {
@@ -704,6 +725,27 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
 
 ggml_metal_device_t ggml_metal_library_get_device(ggml_metal_library_t lib) {
     return lib->dev;
+}
+
+bool ggml_metal_library_has_kernel(ggml_metal_library_t lib, const char * base) {
+    @autoreleasepool {
+        NSString * base_func = [NSString stringWithUTF8String:base];
+        if (lib->override_fns && [lib->override_fns containsObject:base_func]) {
+            return true;
+        }
+        if (!lib->single_library) {
+            return lib->fn_to_lib[base_func] != nil;
+        }
+        return [[lib->objs[0] functionNames] containsObject:base_func];
+    }
+}
+
+bool ggml_metal_library_is_gdn_tensor_failed(ggml_metal_library_t lib, uint32_t bit) {
+    return (atomic_load_explicit(&lib->gdn_tensor_failed, memory_order_relaxed) & bit) != 0;
+}
+
+void ggml_metal_library_mark_gdn_tensor_failed(ggml_metal_library_t lib, uint32_t bit) {
+    atomic_fetch_or_explicit(&lib->gdn_tensor_failed, bit, memory_order_relaxed);
 }
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_metal_library_t lib, const char * name) {

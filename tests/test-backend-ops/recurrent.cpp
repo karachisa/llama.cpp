@@ -614,6 +614,12 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  3, 2, 1, true,  4, keep));
     }
     // Prefill sized to exercise chunked kernels that support replay.
+    test_cases.emplace_back(new test_gated_delta_net_replay( 8,  64,   16, 2, 2, false, 4, true));
+    test_cases.emplace_back(new test_gated_delta_net_replay( 8,  64,   33, 2, 2, false, 4, true));
+    test_cases.emplace_back(new test_gated_delta_net_replay( 8,  64,   33, 2, 2, false, 4, false));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   17, 1, 1, false, 4, true));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   33, 2, 2, false, 4, true));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   33, 2, 2, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   65, 1, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  513, 2, 2, false, 8, false));
@@ -682,11 +688,21 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
 
     // Correlated keys, high beta, and weak decay stress the chunked triangular solve.
     for (int64_t n_tokens : {64, 65, 257}) {
-        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 1, 1, false, false, true));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, n_tokens, 1, 1, false, false, true));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n_tokens, 1, 1, false, false, true));
     }
 
     // Odd V strides require element loads instead of aligned matrix loads.
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 128, 65, 1, 1, false, false, false, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128, 65, 1, 1, false, false, false, true));
+
+    // Chunk-size threshold, tail chunks, padded Q / permuted K strides, and extreme negative decay at higher head count.
+    for (int64_t n_tokens : {15, 16, 17, 31, 32}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128, n_tokens, 1));
+    }
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128, 65, 1, 1, false, false, false, false, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128, 65, 1, 1, false, false, false, false, false, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128, 33, 1, 1, false, false, false, false, false, false, /*g_min=*/-200.0f));
 
     // Q and K can have different strides in both scalar and chunked paths.
     for (int64_t n_tokens : {4, 65}) {

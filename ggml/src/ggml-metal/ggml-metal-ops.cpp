@@ -2099,7 +2099,93 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    const int tensor_nsg = 8; // split-K = 2 across 4 dv-tiles of 16 columns (64 dv cols per threadgroup)
+    const int tensor_c   = 16;
+    const int dv_per_tg  = (tensor_nsg / 2) * 16;
+    const int K          = ggml_get_op_params_i32(op, 0);
+
+    // keep in sync with static threadgroup arrays in kernels/gated_delta_net_tensor.metal:
+    // sk[C*(D+4)] + sq[C*D] + s_tinv_d/s_qkt_d[2*C*C] + s_red[(nsg/2)*2*C*C] + s_gamma/s_exp_g/s_exp_g_end/s_beta[4*C]
+    const size_t tensor_smem = (ne20 == 64 || ne20 == 128)
+        ? (size_t) (tensor_c*(ne20 + 4) + tensor_c*ne20 + 2*tensor_c*tensor_c + tensor_nsg*tensor_c*tensor_c + 4*tensor_c) * sizeof(float)
+        : SIZE_MAX;
+
+    const int64_t tensor_ntg = (ne20 == 64 || ne20 == 128) && ne21 > 0 && ne23 > 0
+        ? (int64_t) (ne20 / dv_per_tg) * ne21 * ne23
+        : 0;
+
+    bool replay_valid = (op->src[6] == nullptr);
+    if (!replay_valid) {
+        const ggml_tensor * pk  = op->src[6];
+        const ggml_tensor * pv  = op->src[7];
+        const ggml_tensor * pgb = op->src[8];
+        const ggml_tensor * rep = op->src[9];
+        const int32_t n_pend    = ggml_get_op_params_i32(op, 1);
+
+        replay_valid = pk != nullptr && pv != nullptr && pgb != nullptr && rep != nullptr &&
+                       n_pend >= 0 &&
+                       pk->type == GGML_TYPE_F32 && pv->type == GGML_TYPE_F32 &&
+                       pgb->type == GGML_TYPE_F32 && rep->type == GGML_TYPE_I32 &&
+                       pk->nb[0]  == sizeof(float) && pk->nb[1]  % sizeof(float) == 0 && pk->nb[2]  % sizeof(float) == 0 && pk->nb[3]  % sizeof(float) == 0 &&
+                       pv->nb[0]  == sizeof(float) && pv->nb[1]  % sizeof(float) == 0 && pv->nb[2]  % sizeof(float) == 0 && pv->nb[3]  % sizeof(float) == 0 &&
+                       pgb->nb[0] == sizeof(float) && pgb->nb[1] % sizeof(float) == 0 && pgb->nb[2] % sizeof(float) == 0 && pgb->nb[3] % sizeof(float) == 0 &&
+                       pk->ne[0]  == ne20 && pk->ne[1]  == ne11 && pk->ne[2]  >= n_pend && pk->ne[3]  == ne23 &&
+                       pv->ne[0]  == ne20 && pv->ne[1]  == ne21 && pv->ne[2]  >= n_pend && pv->ne[3]  == ne23 &&
+                       pgb->ne[0] == 1    && pgb->ne[1] == ne21 && pgb->ne[2] >= (int64_t) 2*n_pend && pgb->ne[3] == ne23 &&
+                       ggml_is_contiguous(rep) && ggml_nelements(rep) == ne23;
+    }
+
+    bool use_tensor = props_dev->has_tensor &&
+                      props_dev->has_simdgroup_reduction &&
+                      props_dev->max_theadgroup_memory_size >= tensor_smem &&
+                      !ggml_is_empty(op) &&
+                      ggml_is_contiguous(op) &&
+                      op->type == GGML_TYPE_F32 &&
+                      op->ne[0] == (int64_t) ne20 * ne21 &&
+                      op->ne[1] == ((int64_t) ne22 + (int64_t) ne20) * ne23 &&
+                      op->ne[2] == 1 &&
+                      op->ne[3] == 1 &&
+                      op->src[0]->type == GGML_TYPE_F32 &&
+                      op->src[1]->type == GGML_TYPE_F32 &&
+                      op->src[2]->type == GGML_TYPE_F32 &&
+                      op->src[3]->type == GGML_TYPE_F32 &&
+                      op->src[4]->type == GGML_TYPE_F32 &&
+                      op->src[5]->type == GGML_TYPE_F32 &&
+                      ggml_is_contiguous(op->src[3]) &&
+                      ggml_is_contiguous(op->src[4]) &&
+                      ggml_is_contiguous(op->src[5]) &&
+                      nb00 == sizeof(float) && nb10 == sizeof(float) && nb20 == sizeof(float) &&
+                      nb01 % sizeof(float) == 0 && nb03 % sizeof(float) == 0 &&
+                      nb11 % sizeof(float) == 0 && nb13 % sizeof(float) == 0 &&
+                      nb21 % sizeof(float) == 0 && nb23 % sizeof(float) == 0 &&
+                      nb02 % sizeof(float) == 0 && nb02 / sizeof(float) <= (uint64_t) INT32_MAX &&
+                      nb12 % sizeof(float) == 0 && nb12 / sizeof(float) <= (uint64_t) INT32_MAX &&
+                      nb22 % sizeof(float) == 0 && nb22 / sizeof(float) <= (uint64_t) INT32_MAX &&
+                      ne00 == ne20 && ne10 == ne20 &&
+                      ne02 == ne22 && ne12 == ne22 &&
+                      (ne20 == 64 || ne20 == 128) &&
+                      op->src[3]->ne[0] == 1 && op->src[3]->ne[1] == ne21 && op->src[3]->ne[2] == ne22 && op->src[3]->ne[3] == ne23 &&
+                      op->src[4]->ne[0] == 1 && op->src[4]->ne[1] == ne21 && op->src[4]->ne[2] == ne22 && op->src[4]->ne[3] == ne23 &&
+                      op->src[5]->ne[0] == ne20 && op->src[5]->ne[1] == ne20 && op->src[5]->ne[2] == ne21 && op->src[5]->ne[3] == ne23 &&
+                      K == 1 &&
+                      replay_valid &&
+                      ne22 >= tensor_c && ne22 <= INT32_MAX - tensor_c &&
+                      tensor_ntg >= 16 &&
+                      ne01 > 0 && ne11 > 0 && ne21 > 0 &&
+                      ne03 > 0 && ne13 > 0 && ne23 > 0 &&
+                      ne23 % ne03 == 0 && ne23 % ne13 == 0;
+
+    auto pipeline = use_tensor
+        ? ggml_metal_library_get_pipeline_gated_delta_net_tensor(lib, op, tensor_nsg)
+        : ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
+
+    if (use_tensor && (!pipeline.pipeline ||
+                       ggml_metal_pipeline_thread_execution_width(pipeline) != 32 ||
+                       tensor_nsg*32 > ggml_metal_pipeline_max_theads_per_threadgroup(pipeline))) {
+        use_tensor = false;
+        pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
+    }
 
     // when fused with the trailing cache cpy, the snapshots are written straight into the
     // recurrent cache and the cpy is skipped (see GGML_METAL_FUSION_GDN_CACHE)
@@ -2201,7 +2287,11 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
 
     const int nsg = pipeline.nsg;
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+    if (use_tensor) {
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne20 / dv_per_tg, ne21, ne23, 32, nsg, 1);
+    } else {
+        ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+    }
 
     return n_fuse;
 }
