@@ -130,11 +130,11 @@ static bool ggml_metal_op_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
 static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
-            return 6;
+            return 2;
         case GGML_TYPE_TQ2_0:
             return 5;
         case GGML_TYPE_BF16:
-            return 4;
+            return 2;
         case GGML_TYPE_F16:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_K:
@@ -156,6 +156,13 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
 
     // the batch shape goes into int16 function constants
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
+
+    // small-M large-K Q8_0 matrices at ne11 <= 4 underfill 40 cores with 8-row MMA tiles;
+    // route them to the 2-row multi-token Q8_0 mat-vec kernel instead
+    if (src0->type == GGML_TYPE_Q8_0 && src0->ne[1] < 320 && src0->ne[0] >= 2048 && src0->ne[0] % 256 == 0 &&
+        src1->ne[1] >= 2 && src1->ne[1] <= 4) {
+        return false;
+    }
 
     return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
         ((uintptr_t) src0->data) % 2 == 0 &&

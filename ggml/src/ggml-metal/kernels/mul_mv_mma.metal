@@ -74,6 +74,30 @@ inline void mul_mv_mma_store(
         thread const mul_mv_mma_tile & tile, ushort tiisg, ushort sgitg) {
     const short NSG = FC_mul_mv_mma_nsg;
 
+    device       float * dst_f32 = (device       float *) dst  + (uint64_t) tile.i1m*args.ne0*args.ne1;
+    device const float * res_f32 = (device const float *) src2 + (uint64_t) tile.i1m*args.ne0*args.ne1;
+
+    if (NSG == 1) {
+        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                const int r0 = tile.i01 + 8*t + tile.fm;
+                if (r0 < args.ne01) {
+                    const int r10 = tile.i11 + 8*rt + tile.fn;
+                    if (r10 < args.ne11) {
+                        const uint64_t i = (uint64_t) r10*args.ne0 + r0;
+                        dst_f32[i] = FC_mul_mv_mma_add ? acc[rt][t][0] + res_f32[i] : acc[rt][t][0];
+                    }
+                    const int r11 = r10 + 1;
+                    if (r11 < args.ne11) {
+                        const uint64_t i = (uint64_t) r11*args.ne0 + r0;
+                        dst_f32[i] = FC_mul_mv_mma_add ? acc[rt][t][1] + res_f32[i] : acc[rt][t][1];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     threadgroup float * red = (threadgroup float *) shmem;
 
     FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
@@ -84,9 +108,6 @@ inline void mul_mv_mma_store(
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device       float * dst_f32 = (device       float *) dst  + (uint64_t) tile.i1m*args.ne0*args.ne1;
-    device const float * res_f32 = (device const float *) src2 + (uint64_t) tile.i1m*args.ne0*args.ne1;
 
     for (short idx = sgitg*32 + tiisg; idx < RT*NT*64; idx += NSG*32) {
         float sum = 0.0f;

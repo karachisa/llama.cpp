@@ -51,6 +51,10 @@ kernel void kernel_bin_fuse_impl(
             if (FC_OP == 3) {
                 dst_row[i0] = src0_row[i0] / src1_row[i1];
             }
+
+            if (FC_OP == 4) {
+                dst_row[i0] = src0_row[i0] * (T1(1.0f) / (T1(1.0f) + exp(-src1_row[i1])));
+            }
         } else {
             T0 res = src0_row[i0];
 
@@ -116,6 +120,10 @@ kernel void kernel_bin_fuse_impl(
 
                 if (FC_OP == 3) {
                     dst_ptr[i0] = src0_ptr[i0] / src1_ptr[i10];
+                }
+
+                if (FC_OP == 4) {
+                    dst_ptr[i0] = src0_ptr[i0] * (T1(1.0f) / (T1(1.0f) + exp(-src1_ptr[i10])));
                 }
             }
         } else {
@@ -443,3 +451,86 @@ template [[host_name("kernel_repeat_bf16")]] kernel kernel_repeat_t kernel_repea
 #endif
 template [[host_name("kernel_repeat_i32")]] kernel kernel_repeat_t kernel_repeat<int>;
 template [[host_name("kernel_repeat_i16")]] kernel kernel_repeat_t kernel_repeat<short>;
+
+// Fused dst = src2 + src0 * sigmoid(src1) for contiguous F32 src0/src2/dst and broadcastable F32 src1.
+// When src1 has ne10 == 1 (scalar per-row gate, e.g. shared expert gate), computes sigmoid once per row
+// and vectorizes the row multiply-add with float4.
+kernel void kernel_sigmoid_mul_add_f32_rowgate_4(
+        constant ggml_metal_kargs_bin & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * src2,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i03 = tgpig.z;
+    const int i02 = tgpig.y;
+    const int i01 = tgpig.x;
+
+    if (i01 >= args.ne01) {
+        return;
+    }
+
+    const int i13 = i03%args.ne13;
+    const int i12 = i02%args.ne12;
+    const int i11 = i01%args.ne11;
+
+    const float g = *(device const float *) (src1 + i13*args.nb13 + i12*args.nb12 + i11*args.nb11);
+    const float s = 1.0f / (1.0f + exp(-g));
+
+    device const float4 * x4 = (device const float4 *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+    device const float4 * a4 = (device const float4 *) (src2 + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
+    device       float4 * d4 = (device       float4 *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
+
+    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+        d4[i0] = a4[i0] + x4[i0] * s;
+    }
+}
+
+// Fused dst = softplus(src0 + src1) * src2 for F32 (e.g. GDN alpha gate: softplus(alpha + dt_bias) * A)
+// src1 and src2 are 1D vectors of length ne00 broadcast across outer dims.
+static inline float bin_log1p_f32(float x) {
+    const float y = x / (2.0f + x);
+    const float y2 = y * y;
+    float p = 1.0f / 13.0f;
+    p = p * y2 + 1.0f / 11.0f;
+    p = p * y2 + 1.0f / 9.0f;
+    p = p * y2 + 1.0f / 7.0f;
+    p = p * y2 + 1.0f / 5.0f;
+    p = p * y2 + 1.0f / 3.0f;
+    p = p * y2 + 1.0f;
+    const float s = 2.0f * y * p;
+    const float l = precise::log(1.0f + x);
+    const float r = select(l, s, (x >= -0.5f) & (x <= 1.0f));
+    return select(r, x, fabs(x) < 2.5e-38f);
+}
+
+kernel void kernel_add_softplus_mul_f32(
+        constant ggml_metal_kargs_bin & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * src2,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i03 = tgpig.z;
+    const int i02 = tgpig.y;
+    const int i01 = tgpig.x;
+
+    if (i01 >= args.ne01) {
+        return;
+    }
+
+    device const float * x = (device const float *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+    device const float * b = (device const float *) src1;
+    device const float * a = (device const float *) src2;
+    device       float * d = (device       float *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
+
+    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+        const float v  = x[i0] + b[i0];
+        const float sp = select(bin_log1p_f32(precise::exp(v)), v, v > 20.0f);
+        d[i0] = sp * a[i0];
+    }
+}

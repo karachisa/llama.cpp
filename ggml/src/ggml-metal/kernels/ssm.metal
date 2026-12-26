@@ -160,6 +160,57 @@ kernel void kernel_ssm_conv_f32_f32_batched_4(
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
 }
 
+// Channel-packed kernel for small token counts (ne1 <= 16): each thread owns one channel
+// across all tokens, giving full 32-lane SIMD occupancy, coalesced output writes, and register
+// reuse of conv weights (and sliding input window when nc == 4).
+kernel void kernel_ssm_conv_f32_f32_ch(
+        constant ggml_metal_kargs_ssm_conv & args,
+        device const  void * src0,
+        device const  void * src1,
+        device       float * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    const int64_t i3 = tgpig.z;
+
+    if (ir >= args.ne01) {
+        return;
+    }
+
+    const int64_t nc  = FC_ssm_conv_nc;
+    const int64_t n_t = args.ne1;
+
+    device const float * s_base = (device const float *) ((device const char *) src0 + ir*args.nb01 + i3*args.nb02);
+    device const float * c      = (device const float *) ((device const char *) src1 + ir*args.nb11);
+    device       char  * d_base = (device       char  *) dst + ir*args.nb0 + i3*args.nb2;
+
+    if (nc == 4 && args.nb00 == sizeof(float)) {
+        const float4 c4 = *(device const float4 *) c;
+        float s0 = s_base[0];
+        float s1 = s_base[1];
+        float s2 = s_base[2];
+
+        for (int64_t i2 = 0; i2 < n_t; ++i2) {
+            const float s3 = s_base[i2 + 3];
+            const float sumf = dot(float4(s0, s1, s2, s3), c4);
+            *(device float *) (d_base + i2*args.nb1) = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+        }
+    } else {
+        for (int64_t i2 = 0; i2 < n_t; ++i2) {
+            device const float * s = (device const float *) ((device const char *) s_base + i2*args.nb00);
+            float sumf = 0.0f;
+            FOR_UNROLL (int64_t i0 = 0; i0 < nc; ++i0) {
+                sumf += s[i0] * c[i0];
+            }
+            *(device float *) (d_base + i2*args.nb1) = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+        }
+    }
+}
+
 // ref: ggml.c:ggml_compute_forward_ssm_scan_f32, Mamba-2 part
 // Optimized version: reduces redundant memory loads by having one thread load shared values
 // TAIL == false is the whole-sequence / decode path: token_offset folds away at compile time.
