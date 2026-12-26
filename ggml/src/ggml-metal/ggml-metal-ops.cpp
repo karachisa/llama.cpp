@@ -2442,6 +2442,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
                          op->src[3]->ne[0] == 1 &&
                          K == 1 &&
                          ne22 >= 16 &&
+                         ne03 > 0 && ne13 > 0 &&
                          ne23 % ne03 == 0 && ne23 % ne13 == 0;
 
     const int nax_nsg = 8; // Split-K = 2 across 4 dv-tiles of 16 columns (64 dv cols / TG)

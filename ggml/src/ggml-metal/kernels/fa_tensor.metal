@@ -335,7 +335,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
     device const char * k_head     = k + (uint64_t) ikv2 * args.nb12;
     device const char * v_head     = v + (uint64_t) ikv2 * args.nb22;
     device const char * mask_slice = mask + (uint64_t) (iq3 % args.ne33) * args.nb33;
-    device const int  * rows_list  = rows + (int64_t) (iq3 % args.ne33) * args.ne11;
+    device const int  * rows_list  = rows + (int64_t) iq3 * args.ne11;
 
     const float qscale = FC_flash_attn_ext_tensor_has_scap ? 1.0f : args.scale;
 
@@ -404,16 +404,21 @@ kernel void kernel_flash_attn_ext_tensor_rows(
             continue;
         }
 
-        // Zero-barrier uniform skip if all mask entries for this TG's active queries are -INF
+        // Zero-barrier uniform skip if all mask entries for this TG's active queries are -INF/NaN
+        // Check raw IEEE-754 half bits so fast-math cannot fold isfinite/-INFINITY away
         {
-            float m_max = -INFINITY;
+            uint has_live = 0u;
             if (r_lane >= 0) {
                 for (int q1 = iq1_min; q1 <= iq1_max; ++q1) {
                     device const half * pm = (device const half *) (mask_slice + (uint64_t) q1 * args.nb31);
-                    m_max = max(m_max, (float) pm[ic + tiisg]);
+                    const ushort u = as_type<ushort>(pm[ic + tiisg]);
+                    if (u != 0xFC00u && (u & 0x7FFFu) <= 0x7C00u) {
+                        has_live = 1u;
+                        break;
+                    }
                 }
             }
-            if (!isfinite(simd_max(m_max))) {
+            if (simd_max(has_live) == 0u) {
                 continue;
             }
         }
@@ -451,14 +456,12 @@ kernel void kernel_flash_attn_ext_tensor_rows(
                 ((threadgroup uint4 *) skv)[i] = k8;
             }
         } else {
-            for (int i = tiitg; i < (C * DK) / 4; i += NT) {
-                const int r = i / (DK / 4);
+            for (int i = tiitg; i < C * DK; i += NT) {
+                const int r = i / DK;
                 const int row_id = (ic + r < args.ne11) ? rows_list[ic + r] : -1;
-                T4 k4 = (T4) ((float4) 0.0f);
-                if (row_id >= 0) {
-                    k4 = ((device const T4 *) (k_head + (uint64_t) row_id * args.nb11))[i % (DK / 4)];
-                }
-                ((threadgroup T4 *) skv)[i] = k4;
+                skv[i] = (row_id >= 0)
+                    ? ((device const T *) (k_head + (uint64_t) row_id * args.nb11))[i % DK]
+                    : (T) 0.0f;
             }
         }
 
@@ -641,14 +644,12 @@ kernel void kernel_flash_attn_ext_tensor_rows(
                 }
             }
         } else {
-            for (int i = tiitg; i < (C * DV) / 4; i += NT) {
-                const int r = i / (DV / 4);
+            for (int i = tiitg; i < C * DV; i += NT) {
+                const int r = i / DV;
                 const int row_id = (ic + r < args.ne11) ? rows_list[ic + r] : -1;
-                T4 v4 = (T4) ((float4) 0.0f);
-                if (row_id >= 0) {
-                    v4 = ((device const T4 *) (v_head + (uint64_t) row_id * args.nb21))[i % (DV / 4)];
-                }
-                ((threadgroup T4 *) skv)[i] = v4;
+                skv[i] = (row_id >= 0)
+                    ? ((device const T *) (v_head + (uint64_t) row_id * args.nb21))[i % DV]
+                    : (T) 0.0f;
             }
         }
 

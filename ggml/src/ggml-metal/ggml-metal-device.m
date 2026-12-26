@@ -2075,6 +2075,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 if (n_group < 1 || n_group > 32) {
                     return false;
                 }
+                const int64_t n_grp1 = (op->src[0]->ne[1] + n_group - 1) / n_group;
+                if (op->ne[1] != (op->type == GGML_TYPE_I32 ? n_grp1 : n_grp1 * n_group)) {
+                    return false;
+                }
+                if (op->ne[2] != op->src[0]->ne[2] || op->ne[3] != op->src[0]->ne[3]) {
+                    return false;
+                }
                 if (n_group == 1) {
                     const size_t n_top_u = op->src[0]->ne[0] > 0 ? (size_t) op->src[0]->ne[0] : 1;
                     if (GGML_PAD(n_top_u * sizeof(int32_t), 16) > dev->props.max_theadgroup_memory_size) {
