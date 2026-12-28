@@ -124,7 +124,7 @@ kernel void kernel_gated_delta_net_impl(
             }
         }
 
-        if (args.keep) {
+        if (args.keep && !(fused && args.in_place && n_r == 0)) {
             device float * dst_state = (device float *)state_out + state_out_base;
             FOR_UNROLL (short j = 0; j < NSG; j++) {
                 const short is = tx*NSG + j;
@@ -586,7 +586,7 @@ kernel void kernel_gated_delta_net_nax_impl(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        if (args.keep) {
+        if (args.keep && !(fused && args.in_place && n_r == 0)) {
             FOR_UNROLL (short f = 0; f < NF; ++f) {
                 gdn_state_store_T(o_state + f * 16, D, S_frag[f], sc);
             }
@@ -962,3 +962,54 @@ template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float2, 2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
 #endif
+
+kernel void kernel_gdn_store_pending(
+        constant ggml_metal_kargs_gdn_store & args,
+        device const char * k,
+        device const char * v,
+        device const char * g,
+        device const char * b,
+        device       char * dk,
+        device       char * dv,
+        device       char * dg,
+        device       char * db,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int32_t h = (int32_t) tgpig.x;
+    const int32_t t = (int32_t) tgpig.y;
+    const int32_t s = (int32_t) tgpig.z;
+
+    const int32_t tid = (int32_t) tpitg.x;
+    const int32_t nth = (int32_t) ntg.x;
+
+    if (h < args.H_k) {
+        device const float * src_k = (device const float *) (k  + (uint64_t) s*args.nb_k3  + (uint64_t) t*args.nb_k2  + (uint64_t) h*args.nb_k1);
+        device       float * dst_k = (device       float *) (dk + (uint64_t) s*args.nb_dk3 + (uint64_t) t*args.nb_dk2 + (uint64_t) h*args.nb_dk1);
+        for (int32_t i = tid; i < args.S_k; i += nth) {
+            dst_k[i] = src_k[i];
+        }
+    }
+
+    {
+        device const float * src_v = (device const float *) (v  + (uint64_t) s*args.nb_v3  + (uint64_t) t*args.nb_v2  + (uint64_t) h*args.nb_v1);
+        device       float * dst_v = (device       float *) (dv + (uint64_t) s*args.nb_dv3 + (uint64_t) t*args.nb_dv2 + (uint64_t) h*args.nb_dv1);
+        for (int32_t i = tid; i < args.S_v; i += nth) {
+            dst_v[i] = src_v[i];
+        }
+    }
+
+    {
+        device const float * src_g = (device const float *) (g  + (uint64_t) s*args.nb_g3  + (uint64_t) t*args.nb_g2  + (uint64_t) h*args.nb_g1);
+        device       float * dst_g = (device       float *) (dg + (uint64_t) s*args.nb_dg3 + (uint64_t) t*args.nb_dg2 + (uint64_t) h*args.nb_dg1);
+        for (int32_t i = tid; i < args.g0; i += nth) {
+            dst_g[i] = src_g[i];
+        }
+    }
+
+    if (tid == 0) {
+        device const float * src_b = (device const float *) (b  + (uint64_t) s*args.nb_b3  + (uint64_t) t*args.nb_b2  + (uint64_t) h*args.nb_b1);
+        device       float * dst_b = (device       float *) (db + (uint64_t) s*args.nb_db3 + (uint64_t) t*args.nb_db2 + (uint64_t) h*args.nb_db1);
+        dst_b[0] = src_b[0];
+    }
+}

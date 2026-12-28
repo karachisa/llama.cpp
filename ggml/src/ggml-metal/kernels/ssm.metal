@@ -211,6 +211,155 @@ kernel void kernel_ssm_conv_f32_f32_ch(
     }
 }
 
+constant bool FC_ssm_conv_state_replay   [[function_constant(FC_SSM_CONV + 3)]];
+constant int  FC_ssm_conv_state_kw       [[function_constant(FC_SSM_CONV + 4)]];
+constant int  FC_ssm_conv_state_dil      [[function_constant(FC_SSM_CONV + 5)]];
+constant bool FC_ssm_conv_state_in_place [[function_constant(FC_SSM_CONV + 6)]];
+constant bool FC_ssm_conv_state_keep     [[function_constant(FC_SSM_CONV + 7)]];
+
+// Fused conv history update + depthwise 1D/dilated conv + SiLU:
+// 1 thread per channel gives coalesced loads/stores across channels without an intermediate transpose.
+template <typename TW>
+kernel void kernel_ssm_conv_state(
+        constant ggml_metal_kargs_ssm_conv_state & args,
+        device const char * hist,
+        device const char * cols,
+        device const char * x,
+        device const char * w,
+        device       char * hist_dst,
+        device       char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    if (ir >= args.C) {
+        return;
+    }
+
+    const int32_t tile_t = (int32_t) tgpig.y;
+    const int32_t i3     = (int32_t) tgpig.z;
+
+    const int kw     = FC_ssm_conv_state_kw;
+    const int dil    = FC_ssm_conv_state_dil;
+    const int n_conv = args.n_conv;
+
+    const int64_t t_start = (int64_t) tile_t * args.tile_t;
+    const int64_t t_end   = min((int64_t) args.n_t, t_start + args.tile_t);
+
+    device const char * x_base = x   + (uint64_t) i3 * args.nb_x2 + (uint64_t) ir * sizeof(float);
+    device       char * d_base = dst + (uint64_t) i3 * args.nb_o2 + (uint64_t) ir * sizeof(float);
+    device const char * w_base = w   + (uint64_t) ir * args.nb_wj;
+
+    constexpr int MAX_HIST = 16;
+    float win[MAX_HIST];
+
+    if (tile_t == 0) {
+        device const char * h_base = (FC_ssm_conv_state_in_place ? (device const char *) hist_dst : hist) +
+            (uint64_t) i3 * args.nb_hs + (uint64_t) ir * args.nb_hj;
+        int32_t win_idx[MAX_HIST];
+
+        if (FC_ssm_conv_state_replay) {
+            device const int32_t * cols_s = (device const int32_t *) (cols + (uint64_t) i3 * args.nb_cs);
+            for (int c = 0; c < n_conv; ++c) {
+                const int32_t ci = cols_s[c];
+                win_idx[c] = ci;
+                win[c]     = *(device const float *) (h_base + (uint64_t) ci * args.nb_hc);
+            }
+        } else {
+            for (int c = 0; c < n_conv; ++c) {
+                win[c] = *(device const float *) (h_base + (uint64_t) c * args.nb_hc);
+            }
+        }
+
+        // Write updated tail after reading win[0..n_conv-1] into registers so in-place replay has no RAW hazard
+        device char * hd_base = hist_dst + (uint64_t) i3 * args.nb_ds + (uint64_t) ir * args.nb_dj;
+        const int32_t n_dst     = args.n_dst;
+        const int32_t start_pos = n_conv + args.n_t - n_dst;
+
+        if (FC_ssm_conv_state_replay && FC_ssm_conv_state_in_place && FC_ssm_conv_state_keep) {
+            for (int j = 0; j < n_conv; ++j) {
+                if (win_idx[j] != j) {
+                    *(device float *) (hd_base + (uint64_t) j * args.nb_dc) = win[j];
+                }
+            }
+            for (int j = n_conv; j < n_dst; ++j) {
+                const int64_t xt_idx = (int64_t) j - n_conv;
+                *(device float *) (hd_base + (uint64_t) j * args.nb_dc) =
+                    *(device const float *) (x_base + (uint64_t) xt_idx * args.nb_x1);
+            }
+        } else {
+            for (int j = 0; j < n_dst; ++j) {
+                const int pos = start_pos + j;
+                const float val = pos < n_conv
+                    ? win[pos]
+                    : *(device const float *) (x_base + (uint64_t) (pos - n_conv) * args.nb_x1);
+                *(device float *) (hd_base + (uint64_t) j * args.nb_dc) = val;
+            }
+        }
+    } else {
+        for (int c = 0; c < n_conv; ++c) {
+            const int64_t xt_idx = t_start - n_conv + c;
+            win[c] = *(device const float *) (x_base + (uint64_t) xt_idx * args.nb_x1);
+        }
+    }
+
+    if (kw == 4 && dil == 1) {
+        const float4 w4 = float4(
+            (float) (*(device const TW *) (w_base + 0 * args.nb_wk)),
+            (float) (*(device const TW *) (w_base + 1 * args.nb_wk)),
+            (float) (*(device const TW *) (w_base + 2 * args.nb_wk)),
+            (float) (*(device const TW *) (w_base + 3 * args.nb_wk)));
+
+        float s0 = win[0];
+        float s1 = win[1];
+        float s2 = win[2];
+
+        for (int64_t t = t_start; t < t_end; ++t) {
+            const float s3 = *(device const float *) (x_base + (uint64_t) t * args.nb_x1);
+            const float sumf = dot(float4(s0, s1, s2, s3), w4);
+            *(device float *) (d_base + (uint64_t) t * args.nb_o1) = sumf / (1.0f + exp(-sumf));
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+        }
+    } else {
+        constexpr int MAX_KW = 8;
+        float w_reg[MAX_KW];
+        for (int k = 0; k < kw; ++k) {
+            w_reg[k] = (float) (*(device const TW *) (w_base + (uint64_t) k * args.nb_wk));
+        }
+
+        int head_ring = 0;
+        for (int64_t t = t_start; t < t_end; ++t) {
+            const float x_t = *(device const float *) (x_base + (uint64_t) t * args.nb_x1);
+            float sumf = 0.0f;
+            for (int k = 0; k < kw - 1; ++k) {
+                int ridx = head_ring + k * dil;
+                if (ridx >= n_conv) {
+                    ridx -= n_conv;
+                }
+                sumf += win[ridx] * w_reg[k];
+            }
+            sumf += x_t * w_reg[kw - 1];
+            *(device float *) (d_base + (uint64_t) t * args.nb_o1) = sumf / (1.0f + exp(-sumf));
+
+            win[head_ring] = x_t;
+            head_ring += 1;
+            if (head_ring == n_conv) {
+                head_ring = 0;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_ssm_conv_state<float>) kernel_ssm_conv_state_t;
+
+template [[host_name("kernel_ssm_conv_state_f32")]] kernel kernel_ssm_conv_state_t kernel_ssm_conv_state<float>;
+template [[host_name("kernel_ssm_conv_state_f16")]] kernel kernel_ssm_conv_state_t kernel_ssm_conv_state<half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_ssm_conv_state_bf16")]] kernel kernel_ssm_conv_state_t kernel_ssm_conv_state<bfloat>;
+#endif
+
 // ref: ggml.c:ggml_compute_forward_ssm_scan_f32, Mamba-2 part
 // Optimized version: reduces redundant memory loads by having one thread load shared values
 // TAIL == false is the whole-sequence / decode path: token_offset folds away at compile time.

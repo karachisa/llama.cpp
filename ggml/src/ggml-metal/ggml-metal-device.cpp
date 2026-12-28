@@ -771,6 +771,35 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_state(
+        ggml_metal_library_t lib, ggml_type wt, bool replay, int32_t kw, int32_t dil, bool in_place, bool keep) {
+    GGML_ASSERT(wt == GGML_TYPE_F32 || wt == GGML_TYPE_F16 || wt == GGML_TYPE_BF16);
+
+    char base[256];
+    char name[256];
+
+    snprintf(base, sizeof(base), "kernel_ssm_conv_state_%s", ggml_type_name(wt));
+    snprintf(name, sizeof(name), "%s_rep=%d_kw=%d_dil=%d_ip=%d_keep=%d",
+             base, replay ? 1 : 0, kw, dil, in_place ? 1 : 0, keep ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool (cv, replay,   FC_SSM_CONV + 3);
+        ggml_metal_cv_set_int32(cv, kw,       FC_SSM_CONV + 4);
+        ggml_metal_cv_set_int32(cv, dil,      FC_SSM_CONV + 5);
+        ggml_metal_cv_set_bool (cv, in_place, FC_SSM_CONV + 6);
+        ggml_metal_cv_set_bool (cv, keep,     FC_SSM_CONV + 7);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan(ggml_metal_library_t lib, const ggml_tensor * op, bool tail)  {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
 
@@ -923,6 +952,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_
     }
 
     res.nsg = nsg;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_store(ggml_metal_library_t lib) {
+    const char * name = "kernel_gdn_store_pending";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
 
     return res;
 }

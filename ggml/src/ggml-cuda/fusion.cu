@@ -531,6 +531,24 @@ static int ggml_cuda_try_gdn_cache_fusion(
                 d->nb[0] != sizeof(float) || d->nb[1] != d->ne[0]*sizeof(float) || d->nb[2] != d->ne[0]*d->ne[1]*sizeof(float)) {
                 break;
             }
+            // do not fuse pending store into GDN if dst aliases the pending inputs read across CTAs
+            bool aliases_pend = false;
+            const uintptr_t d_beg = (uintptr_t) d->data;
+            const uintptr_t d_end = d_beg + ggml_nbytes(d);
+            for (int p = 6; p <= 8; ++p) {
+                const ggml_tensor * pend = gdn->src[p];
+                if (pend && pend->data) {
+                    const uintptr_t p_beg = (uintptr_t) pend->data;
+                    const uintptr_t p_end = p_beg + ggml_nbytes(pend);
+                    if (d_beg < p_end && p_beg < d_end) {
+                        aliases_pend = true;
+                        break;
+                    }
+                }
+            }
+            if (aliases_pend) {
+                break;
+            }
             in_dst[i] = (float *) d->data;
             in_nb2[i] = d->nb[2] / sizeof(float);
             in_nb3[i] = d->nb[3] / sizeof(float);

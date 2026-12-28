@@ -1004,6 +1004,30 @@ typedef struct {
 } ggml_metal_kargs_ssm_conv;
 
 typedef struct {
+    int32_t  C;
+    int32_t  n_hist;
+    int32_t  n_conv;
+    int32_t  n_t;
+    int32_t  n_s;
+    int32_t  n_dst;
+    int32_t  tile_t;
+    int32_t  _pad;
+    uint64_t nb_hc;
+    uint64_t nb_hj;
+    uint64_t nb_hs;
+    uint64_t nb_dc;
+    uint64_t nb_dj;
+    uint64_t nb_ds;
+    uint64_t nb_cs;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_wk;
+    uint64_t nb_wj;
+    uint64_t nb_o1;
+    uint64_t nb_o2;
+} ggml_metal_kargs_ssm_conv_state;
+
+typedef struct {
     int64_t  d_state;
     int64_t  d_inner;
     int64_t  n_head;
@@ -1088,7 +1112,44 @@ typedef struct {
     uint64_t nb81;   // pend_gb
     uint64_t nb82;
     uint64_t nb83;
+    int32_t  in_place; // replay: s and dst_fuse point to the same state memory
+    int32_t  _pad;
 } ggml_metal_kargs_gated_delta_net;
+
+typedef struct {
+    int32_t  S_k;
+    int32_t  H_k;
+    int32_t  S_v;
+    int32_t  H_v;
+    int32_t  g0;
+    int32_t  n_st;
+    int32_t  n_seqs;
+    int32_t  _pad;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    uint64_t nb_k3;
+    uint64_t nb_v1;
+    uint64_t nb_v2;
+    uint64_t nb_v3;
+    uint64_t nb_g1;
+    uint64_t nb_g2;
+    uint64_t nb_g3;
+    uint64_t nb_b1;
+    uint64_t nb_b2;
+    uint64_t nb_b3;
+    uint64_t nb_dk1;
+    uint64_t nb_dk2;
+    uint64_t nb_dk3;
+    uint64_t nb_dv1;
+    uint64_t nb_dv2;
+    uint64_t nb_dv3;
+    uint64_t nb_dg1;
+    uint64_t nb_dg2;
+    uint64_t nb_dg3;
+    uint64_t nb_db1;
+    uint64_t nb_db2;
+    uint64_t nb_db3;
+} ggml_metal_kargs_gdn_store;
 
 typedef struct {
     int32_t  ne00;

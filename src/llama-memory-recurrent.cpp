@@ -1473,8 +1473,9 @@ int32_t llama_memory_recurrent_context::get_rs_z() const {
 }
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
-    // rollback snapshots, zeroed states and extra states go through the gather
-    if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
+    // rollback snapshots and extra states go through the gather; a zeroed cell is also in place when
+    // fill_inplace zeroes that same cell (e.g. cold start with n_seqs == 1 and rs_z == head)
+    if (is_full || get_rs_snapshots() || mem->n != get_ubatch().n_seqs) {
         return false;
     }
 

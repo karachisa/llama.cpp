@@ -176,6 +176,9 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     ggml_tensor * win_cols = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
     GGML_ASSERT(win_cols && win_cols->ne[0] == n_conv);
 
+    // expand x before GET_ROWS so GET_ROWS + CONCAT + CPY stay adjacent in the graph for conv-state fusion
+    ggml_build_forward_expand(gf, x);
+
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
     ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
@@ -240,8 +243,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
-        // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
-        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+        // use from_cache=true so rs_in_place emits 0-row ops (constant graph topology, 0 GPU copies)
+        // backends that fuse store_inputs into GDN must guard against dst aliasing pk/pv/pgb
+        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
     ggml_tensor * pk  = gather(spk,  ck);

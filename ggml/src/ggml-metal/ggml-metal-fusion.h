@@ -20,7 +20,7 @@ struct ggml_metal_device_props;
 
 // the maximum number of nodes that can be fused in a single kernel
 // (also the maximum length of a packed fusion group during graph optimization)
-#define GGML_METAL_FUSION_MAX 16
+#define GGML_METAL_FUSION_MAX 32
 
 typedef enum ggml_metal_fusion_mode {
     // structural checks for the graph optimizer, which runs before the graph tensors are allocated (weights
@@ -48,6 +48,11 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SIGMOID_MUL_ADD, // UNARY(sigmoid) + MUL + ADD (row-scalar gate)
     GGML_METAL_FUSION_ADD_SOFTPLUS_MUL, // ADD + UNARY(softplus) + MUL
     GGML_METAL_FUSION_NORM_MUL_GATED, // RMS_NORM + MUL + UNARY(sigmoid|silu) + MUL
+    GGML_METAL_FUSION_GDN_STORE,      // CPY x 4 (store GDN pending k, v, g, beta into recurrent cache)
+    GGML_METAL_FUSION_SSM_CONV_REPLAY, // GET_ROWS + CONCAT + CPY + CONT + SSM_CONV + UNARY(silu)
+    GGML_METAL_FUSION_SSM_CONV_CACHE,  // CONCAT + CPY + SSM_CONV + UNARY(silu)
+    GGML_METAL_FUSION_PLE_CONV_REPLAY, // GET_ROWS + CONCAT + CPY + CONT + CONV_2D_DW + CONT + UNARY(silu)
+    GGML_METAL_FUSION_PLE_CONV_CACHE,  // CONCAT + CPY + CONV_2D_DW + CONT + UNARY(silu)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

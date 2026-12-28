@@ -2035,6 +2035,8 @@ struct test_ssm_conv_state : public test_case {
     const ggml_type type; // type of x and the conv (F32 with replay), the state is F32
     // check only the stored window, which is exact for every type
     const bool      store_only;
+    const int       fixed_rep;
+    const bool      strided;
 
     static constexpr int64_t n_conv = 3;
     static constexpr int64_t n_hist = n_conv + 4;
@@ -2057,6 +2059,12 @@ struct test_ssm_conv_state : public test_case {
         if (store_only) {
             s += "," + VAR_TO_STR(store_only);
         }
+        if (fixed_rep >= 0) {
+            s += "," + VAR_TO_STR(fixed_rep);
+        }
+        if (strided) {
+            s += "," + VAR_TO_STR(strided);
+        }
         return s;
     }
 
@@ -2066,8 +2074,8 @@ struct test_ssm_conv_state : public test_case {
     }
 
     test_ssm_conv_state(int64_t C = 1024, int64_t Ts = 4, int64_t S = 1, bool replay = true, bool keep = true,
-            ggml_type type = GGML_TYPE_F32, bool store_only = false)
-        : C(C), Ts(Ts), S(S), replay(replay), keep(keep), type(type), store_only(store_only) {}
+            ggml_type type = GGML_TYPE_F32, bool store_only = false, int fixed_rep = -1, bool strided = false)
+        : C(C), Ts(Ts), S(S), replay(replay), keep(keep), type(type), store_only(store_only), fixed_rep(fixed_rep), strided(strided) {}
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
@@ -2075,10 +2083,14 @@ struct test_ssm_conv_state : public test_case {
                 continue;
             }
             if (t->type == GGML_TYPE_I32) {
-                // the window of each sequence starts at another column
-                std::vector<int32_t> cols(n_conv*S);
-                for (int64_t i = 0; i < n_conv*S; ++i) {
-                    cols[i] = (int32_t) ((i/n_conv) % (n_hist - n_conv + 1) + i % n_conv);
+                // the window of each sequence starts at another column (or fixed_rep when specified)
+                const int64_t stride = t->ne[0];
+                std::vector<int32_t> cols(stride*S);
+                for (int64_t s = 0; s < S; ++s) {
+                    const int64_t base = fixed_rep >= 0 ? fixed_rep % (n_hist - n_conv + 1) : s % (n_hist - n_conv + 1);
+                    for (int64_t k = 0; k < n_conv; ++k) {
+                        cols[s*stride + k] = (int32_t) (base + k);
+                    }
                 }
                 ggml_backend_tensor_set(t, cols.data(), 0, ggml_nbytes(t));
             } else {
@@ -2094,7 +2106,8 @@ struct test_ssm_conv_state : public test_case {
 
         // the cells of the ubatch start at cell 1
         ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C*n_cols, S + 2);
-        ggml_tensor * x     = ggml_new_tensor_3d(ctx, type, C, Ts, S);
+        ggml_tensor * x_buf = ggml_new_tensor_3d(ctx, type, strided ? C + 4096 : C, Ts, S);
+        ggml_tensor * x     = strided ? ggml_view_3d(ctx, x_buf, C, Ts, S, x_buf->nb[1], x_buf->nb[2], 0) : x_buf;
         ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv + 1, C);
         ggml_set_name(state, "state");
 
@@ -2103,9 +2116,10 @@ struct test_ssm_conv_state : public test_case {
         ggml_tensor * conv_x;
         ggml_tensor * st;
         if (replay) {
-            ggml_tensor * cols = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_conv, S);
-            ggml_tensor * hist = ggml_reshape_3d(ctx, rows, C, n_hist, S);
-            ggml_tensor * cat  = ggml_concat(ctx, ggml_get_rows(ctx, hist, cols), x, 1);
+            ggml_tensor * cols_buf = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, strided ? 9 : n_conv, S);
+            ggml_tensor * cols     = strided ? ggml_view_2d(ctx, cols_buf, n_conv, S, cols_buf->nb[1], 0) : cols_buf;
+            ggml_tensor * hist     = ggml_reshape_3d(ctx, rows, C, n_hist, S);
+            ggml_tensor * cat      = ggml_concat(ctx, ggml_get_rows(ctx, hist, cols), x, 1);
 
             const int64_t n_dst = keep ? n_conv + Ts : n_conv;
             GGML_ASSERT(n_dst <= n_hist);
@@ -2149,6 +2163,130 @@ struct test_ssm_conv_state : public test_case {
 // the gated delta net of a recurrent layer and its inputs (build_recurrent_attn), with the nodes in the order of the
 // CUDA graph_optimize: q, k = rms_norm + scale of the conv output, the gate = softplus(alpha + dt)*a, beta = sigmoid
 // of its logits, the gdn, then the store of the new state and, with replay rollback, of the inputs
+struct test_ple_conv_state : public test_case {
+    const int64_t   C, Ts, S;
+    const bool      replay;
+    const bool      keep;
+    const ggml_type type_w;
+    const int       fixed_rep;
+    const bool      strided;
+
+    static constexpr int64_t kern   = 4;
+    static constexpr int64_t dil    = 3;
+    static constexpr int64_t n_conv = (kern - 1)*dil;
+    static constexpr int64_t n_hist = n_conv + 4;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "PLE_CONV_STATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        std::string s = VARS_TO_STR5(C, Ts, S, replay, keep);
+        if (type_w != GGML_TYPE_F32) {
+            s += "," + VAR_TO_STR(type_w);
+        }
+        if (fixed_rep >= 0) {
+            s += "," + VAR_TO_STR(fixed_rep);
+        }
+        if (strided) {
+            s += "," + VAR_TO_STR(strided);
+        }
+        return s;
+    }
+
+    double max_nmse_err() override {
+        return type_w != GGML_TYPE_F32 ? 1e-4 : test_case::max_nmse_err();
+    }
+
+    test_ple_conv_state(int64_t C = 256, int64_t Ts = 4, int64_t S = 1, bool replay = true, bool keep = true,
+            ggml_type type_w = GGML_TYPE_F32, int fixed_rep = -1, bool strided = false)
+        : C(C), Ts(Ts), S(S), replay(replay), keep(keep), type_w(type_w), fixed_rep(fixed_rep), strided(strided) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != NULL) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                const int64_t stride = t->ne[0];
+                std::vector<int32_t> cols(stride*S);
+                for (int64_t s = 0; s < S; ++s) {
+                    const int64_t base = fixed_rep >= 0 ? fixed_rep % (n_hist - n_conv + 1) : s % (n_hist - n_conv + 1);
+                    for (int64_t k = 0; k < n_conv; ++k) {
+                        cols[s*stride + k] = (int32_t) (base + k);
+                    }
+                }
+                ggml_backend_tensor_set(t, cols.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+
+        const int64_t n_cols = replay ? n_hist : n_conv;
+
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C*n_cols, S + 2);
+        ggml_tensor * x_buf = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, strided ? C + 4096 : C, Ts, S);
+        ggml_tensor * x     = strided ? ggml_view_3d(ctx, x_buf, C, Ts, S, x_buf->nb[1], x_buf->nb[2], 0) : x_buf;
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, type_w, kern, C);
+        ggml_set_name(state, "state");
+
+        ggml_tensor * rows = ggml_view_2d(ctx, state, C*n_cols, S, state->nb[1], state->nb[1]);
+
+        ggml_tensor * padded;
+        ggml_tensor * st;
+        if (replay) {
+            ggml_tensor * cols_buf = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, strided ? n_conv + 5 : n_conv, S);
+            ggml_tensor * cols     = strided ? ggml_view_2d(ctx, cols_buf, n_conv, S, cols_buf->nb[1], 0) : cols_buf;
+            ggml_tensor * hist     = ggml_reshape_3d(ctx, rows, C, n_hist, S);
+            ggml_tensor * cat      = ggml_concat(ctx, ggml_get_rows(ctx, hist, cols), x, 1);
+
+            const int64_t n_dst = keep ? n_conv + Ts : n_conv;
+            GGML_ASSERT(n_dst <= n_hist);
+
+            ggml_tensor * tail     = ggml_view_3d(ctx, cat, C, n_dst, S, cat->nb[1], cat->nb[2], (n_conv + Ts - n_dst)*cat->nb[1]);
+            ggml_tensor * hist_all = ggml_reshape_3d(ctx, state, C, n_hist, S + 2);
+            ggml_tensor * hist_dst = ggml_view_3d(ctx, hist_all, C, n_dst, S, hist_all->nb[1], hist_all->nb[2], hist_all->nb[2]);
+            st     = ggml_cpy(ctx, tail, hist_dst);
+            padded = ggml_cont(ctx, ggml_transpose(ctx, cat));
+        } else {
+            ggml_tensor * xt = ggml_transpose(ctx, x);
+            if (gf) {
+                ggml_build_forward_expand(gf, xt);
+            }
+            ggml_tensor * win = ggml_reshape_3d(ctx, rows, n_conv, C, S);
+            padded = ggml_concat(ctx, win, xt, 0);
+
+            ggml_tensor * last = ggml_view_3d(ctx, padded, n_conv, C, S, padded->nb[1], padded->nb[2], ggml_row_size(padded->type, Ts));
+            ggml_tensor * cell = ggml_view_2d(ctx, state, n_conv*C, S, state->nb[1], state->nb[1]);
+            st = ggml_cpy(ctx, last, cell);
+        }
+        if (gf) {
+            ggml_build_forward_expand(gf, st);
+        }
+        verify.push_back(st);
+
+        ggml_tensor * img    = ggml_reshape_4d(ctx, padded, padded->ne[0], 1, C, S);
+        ggml_tensor * knl    = ggml_reshape_4d(ctx, w, kern, 1, 1, C);
+        ggml_tensor * y      = ggml_conv_2d_dw_direct(ctx, knl, img, 1, 1, 0, 0, dil, 1);
+        ggml_tensor * conv_x = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_3d(ctx, y, Ts, C, S)));
+        ggml_tensor * out    = ggml_silu(ctx, conv_x);
+        ggml_set_name(out, "out");
+        verify.push_back(out);
+
+        return out;
+    }
+};
+
 struct test_gdn_prologue : public test_case {
     const int64_t head_count; // k heads
     const int     v_repeat;
@@ -2159,6 +2297,7 @@ struct test_gdn_prologue : public test_case {
     const bool    merged; // beta and alpha are the rows of one matmul
 
     const ggml_type type_conv; // type of the conv output, so of q, k and v
+    const int       fixed_rep;
 
     static constexpr int64_t S      = 128;
     static constexpr int64_t n_pend = 4;
@@ -2178,12 +2317,15 @@ struct test_gdn_prologue : public test_case {
         if (type_conv != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_conv);
         }
+        if (fixed_rep >= 0) {
+            s += "," + VAR_TO_STR(fixed_rep);
+        }
         return s;
     }
 
     test_gdn_prologue(int64_t head_count = 2, int v_repeat = 2, int64_t n_seq_tokens = 4, int64_t n_seqs = 1, bool replay = true, bool keep = true, bool merged = false,
-            ggml_type type_conv = GGML_TYPE_F32)
-        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged), type_conv(type_conv) {}
+            ggml_type type_conv = GGML_TYPE_F32, int fixed_rep = -1)
+        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged), type_conv(type_conv), fixed_rep(fixed_rep) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
@@ -2295,7 +2437,7 @@ struct test_gdn_prologue : public test_case {
             } else if (strcmp(t->name, "n_rep") == 0) {
                 std::vector<int32_t> data(n_seqs);
                 for (int64_t i = 0; i < n_seqs; ++i) {
-                    data[i] = std::uniform_int_distribution<int32_t>(1, n_pend)(rng);
+                    data[i] = fixed_rep >= 0 ? fixed_rep : std::uniform_int_distribution<int32_t>(1, n_pend)(rng);
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "pend_k") == 0) {
@@ -5145,6 +5287,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_ssm_conv_state(1024,  4, 1, true, keep));
         test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, true, keep));
     }
+    for (int rep : { 0, 1, 2 }) {
+        test_cases.emplace_back(new test_ssm_conv_state(1024,  3, 1, true, true,  GGML_TYPE_F32, false, rep, false));
+        test_cases.emplace_back(new test_ssm_conv_state(1024,  3, 1, true, false, GGML_TYPE_F32, false, rep, false));
+    }
+    test_cases.emplace_back(new test_ssm_conv_state(1024,  3, 2, true, true,  GGML_TYPE_F32, false, 1, true));
     test_cases.emplace_back(new test_ssm_conv_state(10240, 4, 1, true, true));
     test_cases.emplace_back(new test_ssm_conv_state(1024, 32, 2, true, false));
     test_cases.emplace_back(new test_ssm_conv_state(1024, 40, 1, true, false));
@@ -5152,6 +5299,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int64_t Ts : { 1, 2, 8, 32, 40, 130, 512 }) {
         test_cases.emplace_back(new test_ssm_conv_state(1024, Ts, 1, false, false));
     }
+    test_cases.emplace_back(new test_ssm_conv_state(1024,  4, 2, false, false, GGML_TYPE_F32, false, -1, true));
     test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
     // BF16 x: the state is cast to BF16 before the concat; the stored window is exact, so it is also checked alone
@@ -5159,15 +5307,40 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_ssm_conv_state(1024,  2, 2, false, false, GGML_TYPE_BF16, true));
     test_cases.emplace_back(new test_ssm_conv_state(1024, 130, 2, false, false, GGML_TYPE_BF16));
 
+    // ple conv state + store + conv_2d_dw_direct(dil=3) + silu fusion
+    for (bool keep : { true, false }) {
+        test_cases.emplace_back(new test_ple_conv_state(256, 1, 1, true, keep, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_ple_conv_state(256, 4, 1, true, keep, GGML_TYPE_F16));
+    }
+    for (int rep : { 0, 1, 2 }) {
+        test_cases.emplace_back(new test_ple_conv_state(256, 3, 2, true, true,  GGML_TYPE_F16, rep, false));
+        test_cases.emplace_back(new test_ple_conv_state(256, 3, 1, true, false, GGML_TYPE_F16, rep, false));
+    }
+    test_cases.emplace_back(new test_ple_conv_state(8192, 4, 1, true,  true,  GGML_TYPE_F16,  1, true));
+    test_cases.emplace_back(new test_ple_conv_state(8192, 13, 1, true, false, GGML_TYPE_F16,  0, false));
+    test_cases.emplace_back(new test_ple_conv_state(8192, 46, 1, true, false, GGML_TYPE_F16,  0, false));
+    test_cases.emplace_back(new test_ple_conv_state(256,  70, 1, true, false, GGML_TYPE_F16,  0, false));
+    test_cases.emplace_back(new test_ple_conv_state(256,  3, 1, true,  true,  GGML_TYPE_F32,  1, true));
+    test_cases.emplace_back(new test_ple_conv_state(256,  1, 1, false, false, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_ple_conv_state(256,  3, 2, false, false, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_ple_conv_state(256, 65, 1, false, false, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_ple_conv_state(256,  4, 2, false, false, GGML_TYPE_F32, -1, true));
+    test_cases.emplace_back(new test_ple_conv_state(8192, 1, 1, false, false, GGML_TYPE_F16));
+
     // gdn + its inputs + the stores fusion; with replay and 5 tokens, or without it and 65 tokens, it is not fused
     test_cases.emplace_back(new test_gdn_prologue(2,  2,  4, 1, true,  true,  false));
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  4, 1, true,  true,  false));
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  1, 1, true,  false, false));
+    for (int rep : { 0, 1, 2 }) {
+        test_cases.emplace_back(new test_gdn_prologue(16, 3, 3, 1, true, true, false, GGML_TYPE_F32, rep));
+    }
+    test_cases.emplace_back(new test_gdn_prologue(4,  3,  3, 2, true,  true,  true,  GGML_TYPE_F32, 0));
     test_cases.emplace_back(new test_gdn_prologue(4,  3,  2, 3, true,  true,  true));
     test_cases.emplace_back(new test_gdn_prologue(4,  1,  3, 2, true,  false, true));
     test_cases.emplace_back(new test_gdn_prologue(2,  2,  5, 1, true,  false, false));
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  1, 1, false, false, false));
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  8, 1, false, false, false));
+    test_cases.emplace_back(new test_gdn_prologue(16, 3, 16, 1, false, false, false));
     test_cases.emplace_back(new test_gdn_prologue(4,  3,  3, 2, false, false, true));
     test_cases.emplace_back(new test_gdn_prologue(16, 3, 65, 1, false, false, false));
     test_cases.emplace_back(new test_gdn_prologue(16, 2,  4, 1, true,  true,  false, GGML_TYPE_BF16));
