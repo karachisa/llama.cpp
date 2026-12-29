@@ -3,10 +3,11 @@
 
 #ifdef GGML_METAL_HAS_TENSOR
 
-constant bool FC_flash_attn_ext_tensor_has_mask  [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 0)]];
-constant bool FC_flash_attn_ext_tensor_has_sinks [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 1)]];
-constant bool FC_flash_attn_ext_tensor_has_bias  [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 2)]];
-constant bool FC_flash_attn_ext_tensor_has_scap  [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 3)]];
+constant bool    FC_flash_attn_ext_tensor_has_mask  [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 0)]];
+constant bool    FC_flash_attn_ext_tensor_has_sinks [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 1)]];
+constant bool    FC_flash_attn_ext_tensor_has_bias  [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 2)]];
+constant bool    FC_flash_attn_ext_tensor_has_scap  [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 3)]];
+constant int32_t FC_flash_attn_ext_tensor_nwg       [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 4)]];
 
 // ref: https://arxiv.org/pdf/2307.08691.pdf
 template<
@@ -315,8 +316,12 @@ kernel void kernel_flash_attn_ext_tensor_rows(
     static_assert(DK % 8 == 0, "DK must be divisible by 8");
     static_assert(C == 16 || C == 32, "C must be 16 or 32");
     static_assert(QT % NSG == 0, "QT must be divisible by NSG");
+    static_assert(((C * DK) / 16) % NW == 0, "Q8_0 half-block count must be divisible by NW");
+    static_assert(((C * DK) / 8)  % NW == 0, "F16 uint4 count must be divisible by NW");
 
-    const int iq3   = (int) tgpig[2]; // slice
+    const int NWG   = FC_flash_attn_ext_tensor_nwg;
+    const int iwg   = (NWG > 1) ? ((int) tgpig[2] % NWG) : 0;
+    const int iq3   = (NWG > 1) ? ((int) tgpig[2] / NWG) : (int) tgpig[2]; // slice
     const int ikv2  = (int) tgpig[1]; // KV head
     const int G     = args.ne02 / args.ne_12_2;
     const int M_tot = args.ne01 * G;
@@ -324,12 +329,12 @@ kernel void kernel_flash_attn_ext_tensor_rows(
 
     const short tiitg = (short) (sgitg * NW + tiisg);
 
-    threadgroup T     * sq  = (threadgroup T     *) shmem;          // [QT, DK]
-    threadgroup T     * skv = (threadgroup T     *) (sq  + QT*DK);  // [C,  DK]
-    threadgroup float * ss  = (threadgroup float *) (skv + C*DK);   // [QT, C]
-    threadgroup T     * sp  = (threadgroup T     *) (ss  + QT*C);   // [QT, C]
-    threadgroup float * sr  = (threadgroup float *) (sp  + QT*C);   // [QT]
-    threadgroup int   * sf  = (threadgroup int   *) (sr  + QT);     // [1]
+    threadgroup T          * sq  = (threadgroup T          *) shmem;          // [QT, DK]
+    threadgroup T          * skv = (threadgroup T          *) (sq  + QT*DK);  // [C,  DK]
+    threadgroup float      * ss  = (threadgroup float      *) (skv + C*DK);   // [QT, C]
+    threadgroup T          * sp  = (threadgroup T          *) (ss  + QT*C);   // [QT, C]
+    threadgroup float      * sr  = (threadgroup float      *) (sp  + QT*C);   // [QT]
+    threadgroup atomic_int * sf  = (threadgroup atomic_int *) (sr  + QT);     // [1]
 
     device const char * q_slice    = q + (uint64_t) iq3 * args.nb03;
     device const char * k_head     = k + (uint64_t) ikv2 * args.nb12;
@@ -392,13 +397,14 @@ kernel void kernel_flash_attn_ext_tensor_rows(
     const bool v_u4 = !KV_Q8_0 && ((((uintptr_t) v_head) & 15) == 0) && ((args.nb21 & 15) == 0);
 
     if (tiitg == 0) {
-        sf[0] = 0;
+        atomic_store_explicit(&sf[0], 0, memory_order_relaxed);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int ic0 = 0, ic = 0; ic < args.ne11; ++ic0, ic += C) {
-        // Zero-barrier uniform skip: every SG checks the C row indices in L1
+    for (int ic0 = iwg, ic = iwg * C; ic < args.ne11; ic0 += NWG, ic += NWG * C) {
+        // Zero-barrier uniform skip: every SG checks the C row indices in L1.
+        // Note: kv_rows can contain -1 mid-array, so always continue (never break).
         const int r_lane = (tiisg < (ushort) C && ic + (int) tiisg < args.ne11) ? rows_list[ic + tiisg] : -1;
         if (simd_max(r_lane) < 0) {
             continue;
@@ -423,14 +429,14 @@ kernel void kernel_flash_attn_ext_tensor_rows(
             }
         }
 
-        // Gather K[C, DK] into threadgroup skv
+        // Gather K[C, DK] into threadgroup skv (reuse r_lane across simdgroup via shuffle)
         if constexpr (KV_Q8_0) {
             for (int hb = tiitg; hb < (C * DK) / 16; hb += NT) {
                 const int r      = hb / (DK / 16);
                 const int sub    = hb % (DK / 16);
                 const int blk    = sub >> 1;
                 const int half_b = sub & 1;
-                const int row_id = (ic + r < args.ne11) ? rows_list[ic + r] : -1;
+                const int row_id = simd_shuffle(r_lane, (ushort) r);
                 threadgroup T4 * dst4 = (threadgroup T4 *) (skv + r * DK + sub * 16);
                 if (row_id >= 0) {
                     device const block_q8_0 * xb = (device const block_q8_0 *) (k_head + (uint64_t) row_id * args.nb11) + blk;
@@ -448,7 +454,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
         } else if (k_u4) {
             for (int i = tiitg; i < (C * DK) / 8; i += NT) {
                 const int r = i / (DK / 8);
-                const int row_id = (ic + r < args.ne11) ? rows_list[ic + r] : -1;
+                const int row_id = simd_shuffle(r_lane, (ushort) r);
                 uint4 k8 = uint4(0u);
                 if (row_id >= 0) {
                     k8 = ((device const uint4 *) (k_head + (uint64_t) row_id * args.nb11))[i % (DK / 8)];
@@ -458,7 +464,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
         } else {
             for (int i = tiitg; i < C * DK; i += NT) {
                 const int r = i / DK;
-                const int row_id = (ic + r < args.ne11) ? rows_list[ic + r] : -1;
+                const int row_id = simd_shuffle(r_lane, (ushort) r);
                 skv[i] = (row_id >= 0)
                     ? ((device const T *) (k_head + (uint64_t) row_id * args.nb11))[i % DK]
                     : (T) 0.0f;
@@ -483,7 +489,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
                 const int sub    = tiitg % (DV / 16);
                 const int blk    = sub >> 1;
                 const int half_b = sub & 1;
-                const int row_id = (ic + r < args.ne11) ? rows_list[ic + r] : -1;
+                const int row_id = simd_shuffle(r_lane, (ushort) r);
                 if (row_id >= 0) {
                     device const block_q8_0 * xb = (device const block_q8_0 *) (v_head + (uint64_t) row_id * args.nb21) + blk;
                     device const packed_char4 * qs = (device const packed_char4 *) xb->qs + half_b * 4;
@@ -503,7 +509,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
                 uint4 v8 = uint4(0u);
                 if (i < (C * DV) / 8) {
                     const int r = i / (DV / 8);
-                    const int row_id = (ic + r < args.ne11) ? rows_list[ic + r] : -1;
+                    const int row_id = simd_shuffle(r_lane, (ushort) r);
                     if (row_id >= 0) {
                         v8 = ((device const uint4 *) (v_head + (uint64_t) row_id * args.nb21))[i % (DV / 8)];
                     }
@@ -539,7 +545,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
                     ms   = exp(M[p] - m);
                     M[p] = m;
                     if (tiisg == 0) {
-                        sf[0] = ic0 + 1;
+                        atomic_store_explicit(&sf[0], ic0 + 1, memory_order_relaxed);
                     }
                 }
 
@@ -556,7 +562,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
             const ushort half_id = tiisg >> 4;
             const ushort col     = tiisg & 15;
             const int    c_idx   = ic + (int) col;
-            const bool   col_ok  = (c_idx < args.ne11) && (rows_list[c_idx] >= 0);
+            const bool   col_ok  = simd_shuffle(r_lane, col) >= 0;
 
             FOR_UNROLL (short p = 0; p < NQ_PER_SG; ++p) {
                 const short j  = (p * NSG + sgitg) * 2 + half_id;
@@ -585,7 +591,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
                     ms   = exp(M[p] - m);
                     M[p] = m;
                     if (col == 0) {
-                        sf[0] = ic0 + 1;
+                        atomic_store_explicit(&sf[0], ic0 + 1, memory_order_relaxed);
                     }
                 }
 
@@ -621,7 +627,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
                 const int sub    = hb % (DV / 16);
                 const int blk    = sub >> 1;
                 const int half_b = sub & 1;
-                const int row_id = (ic + r < args.ne11) ? rows_list[ic + r] : -1;
+                const int row_id = simd_shuffle(r_lane, (ushort) r);
                 threadgroup T4 * dst4 = (threadgroup T4 *) (skv + r * DV + sub * 16);
                 if (row_id >= 0) {
                     device const block_q8_0 * xb = (device const block_q8_0 *) (v_head + (uint64_t) row_id * args.nb21) + blk;
@@ -646,7 +652,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
         } else {
             for (int i = tiitg; i < C * DV; i += NT) {
                 const int r = i / DV;
-                const int row_id = (ic + r < args.ne11) ? rows_list[ic + r] : -1;
+                const int row_id = simd_shuffle(r_lane, (ushort) r);
                 skv[i] = (row_id >= 0)
                     ? ((device const T *) (v_head + (uint64_t) row_id * args.nb21))[i % DV]
                     : (T) 0.0f;
@@ -656,7 +662,7 @@ kernel void kernel_flash_attn_ext_tensor_rows(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // O = diag(ms) * O + P * V
-        if (sf[0] == ic0 + 1) {
+        if (atomic_load_explicit(&sf[0], memory_order_relaxed) == ic0 + 1) {
             FOR_UNROLL (short i = 0; i < (short) co.get_capacity(); ++i) {
                 if (co.is_valid_element(i)) {
                     co[i] *= sr[co.get_multidimensional_index(i)[1]];
@@ -669,55 +675,166 @@ kernel void kernel_flash_attn_ext_tensor_rows(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Final normalization (with optional sinks)
-    if constexpr (C == 32) {
-        FOR_UNROLL (short p = 0; p < NQ_PER_SG; ++p) {
-            const short j  = p * NSG + sgitg;
-            const int   jq = jq0 + j;
-            float ms = 1.0f;
-            if (FC_flash_attn_ext_tensor_has_sinks && jq < M_tot) {
-                const int   iq2 = ikv2 * G + (jq % G);
-                const float sk  = ((device const float *) sinks)[iq2];
-                const float m   = max(M[p], sk);
-                ms   = exp(M[p] - m);
-                S[p] = S[p] * ms + exp(sk - m);
+    if (NWG == 1) {
+        // Final normalization (with optional sinks)
+        if constexpr (C == 32) {
+            FOR_UNROLL (short p = 0; p < NQ_PER_SG; ++p) {
+                const short j  = p * NSG + sgitg;
+                const int   jq = jq0 + j;
+                float ms = 1.0f;
+                if (FC_flash_attn_ext_tensor_has_sinks && jq < M_tot) {
+                    const int   iq2 = ikv2 * G + (jq % G);
+                    const float sk  = ((device const float *) sinks)[iq2];
+                    const float m   = max(M[p], sk);
+                    ms   = exp(M[p] - m);
+                    S[p] = S[p] * ms + exp(sk - m);
+                }
+                if (tiisg == 0) {
+                    sr[j] = S[p] == 0.0f ? 0.0f : ms / S[p];
+                }
             }
-            if (tiisg == 0) {
-                sr[j] = S[p] == 0.0f ? 0.0f : ms / S[p];
+        } else {
+            const ushort half_id = tiisg >> 4;
+            const ushort col     = tiisg & 15;
+            FOR_UNROLL (short p = 0; p < NQ_PER_SG; ++p) {
+                const short j  = (p * NSG + sgitg) * 2 + half_id;
+                const int   jq = jq0 + j;
+                float ms = 1.0f;
+                if (FC_flash_attn_ext_tensor_has_sinks && jq < M_tot) {
+                    const int   iq2 = ikv2 * G + (jq % G);
+                    const float sk  = ((device const float *) sinks)[iq2];
+                    const float m   = max(M[p], sk);
+                    ms   = exp(M[p] - m);
+                    S[p] = S[p] * ms + exp(sk - m);
+                }
+                if (col == 0) {
+                    sr[j] = S[p] == 0.0f ? 0.0f : ms / S[p];
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        device float * dst_f32 = (device float *) dst;
+        FOR_UNROLL (short i = 0; i < (short) co.get_capacity(); ++i) {
+            if (co.is_valid_element(i)) {
+                const auto idx = co.get_multidimensional_index(i);
+                const int  j   = idx[1];
+                const int  jq  = jq0 + j;
+                if (jq < M_tot) {
+                    const int iq1 = jq / G;
+                    const int iq2 = ikv2 * G + (jq % G);
+                    dst_f32[(((uint64_t) iq3 * args.ne2 + iq1) * args.ne1 + iq2) * DV + idx[0]] = co[i] * sr[j];
+                }
             }
         }
     } else {
-        const ushort half_id = tiisg >> 4;
-        const ushort col     = tiisg & 15;
-        FOR_UNROLL (short p = 0; p < NQ_PER_SG; ++p) {
-            const short j  = (p * NSG + sgitg) * 2 + half_id;
-            const int   jq = jq0 + j;
-            float ms = 1.0f;
-            if (FC_flash_attn_ext_tensor_has_sinks && jq < M_tot) {
-                const int   iq2 = ikv2 * G + (jq % G);
-                const float sk  = ((device const float *) sinks)[iq2];
-                const float m   = max(M[p], sk);
-                ms   = exp(M[p] - m);
-                S[p] = S[p] * ms + exp(sk - m);
+        // Split-KV epilogue: write interleaved partial O and (S, M) for kernel_flash_attn_ext_vec_reduce
+        const uint64_t nrows = (uint64_t) args.ne3 * args.ne2 * args.ne1;
+        device float * dst1  = (device float *) dst + nrows * DV * NWG;
+
+        if constexpr (C == 32) {
+            FOR_UNROLL (short p = 0; p < NQ_PER_SG; ++p) {
+                const short j  = p * NSG + sgitg;
+                const int   jq = jq0 + j;
+                float ms = 1.0f;
+                if (FC_flash_attn_ext_tensor_has_sinks && iwg == 0 && jq < M_tot) {
+                    const int   iq2 = ikv2 * G + (jq % G);
+                    const float sk  = ((device const float *) sinks)[iq2];
+                    const float m   = max(M[p], sk);
+                    ms   = exp(M[p] - m);
+                    M[p] = m;
+                    S[p] = S[p] * ms + exp(sk - m);
+                }
+                if (tiisg == 0) {
+                    if (FC_flash_attn_ext_tensor_has_sinks && iwg == 0) {
+                        sr[j] = ms;
+                    }
+                    if (jq < M_tot) {
+                        const int iq1 = jq / G;
+                        const int iq2 = ikv2 * G + (jq % G);
+                        const uint64_t rid = ((uint64_t) iq3 * args.ne2 + iq1) * args.ne1 + iq2;
+                        dst1[rid * (2 * NWG) + 2 * iwg + 0] = S[p];
+                        dst1[rid * (2 * NWG) + 2 * iwg + 1] = M[p];
+                    }
+                }
             }
-            if (col == 0) {
-                sr[j] = S[p] == 0.0f ? 0.0f : ms / S[p];
+        } else {
+            const ushort half_id = tiisg >> 4;
+            const ushort col     = tiisg & 15;
+            FOR_UNROLL (short p = 0; p < NQ_PER_SG; ++p) {
+                const short j  = (p * NSG + sgitg) * 2 + half_id;
+                const int   jq = jq0 + j;
+                float ms = 1.0f;
+                if (FC_flash_attn_ext_tensor_has_sinks && iwg == 0 && jq < M_tot) {
+                    const int   iq2 = ikv2 * G + (jq % G);
+                    const float sk  = ((device const float *) sinks)[iq2];
+                    const float m   = max(M[p], sk);
+                    ms   = exp(M[p] - m);
+                    M[p] = m;
+                    S[p] = S[p] * ms + exp(sk - m);
+                }
+                if (col == 0) {
+                    if (FC_flash_attn_ext_tensor_has_sinks && iwg == 0) {
+                        sr[j] = ms;
+                    }
+                    if (jq < M_tot) {
+                        const int iq1 = jq / G;
+                        const int iq2 = ikv2 * G + (jq % G);
+                        const uint64_t rid = ((uint64_t) iq3 * args.ne2 + iq1) * args.ne1 + iq2;
+                        dst1[rid * (2 * NWG) + 2 * iwg + 0] = S[p];
+                        dst1[rid * (2 * NWG) + 2 * iwg + 1] = M[p];
+                    }
+                }
             }
         }
-    }
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (FC_flash_attn_ext_tensor_has_sinks && iwg == 0) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            FOR_UNROLL (short i = 0; i < (short) co.get_capacity(); ++i) {
+                if (co.is_valid_element(i)) {
+                    co[i] *= sr[co.get_multidimensional_index(i)[1]];
+                }
+            }
+        }
 
-    device float * dst_f32 = (device float *) dst;
-    FOR_UNROLL (short i = 0; i < (short) co.get_capacity(); ++i) {
-        if (co.is_valid_element(i)) {
-            const auto idx = co.get_multidimensional_index(i);
-            const int  j   = idx[1];
-            const int  jq  = jq0 + j;
-            if (jq < M_tot) {
-                const int iq1 = jq / G;
-                const int iq2 = ikv2 * G + (jq % G);
-                dst_f32[(((uint64_t) iq3 * args.ne2 + iq1) * args.ne1 + iq2) * DV + idx[0]] = co[i] * sr[j];
+        constexpr short DV4 = DV / 4;
+        if constexpr (QT <= C) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup float * so = (threadgroup float *) shmem; // [QT, DV] fits in sq + skv
+            FOR_UNROLL (short i = 0; i < (short) co.get_capacity(); ++i) {
+                if (co.is_valid_element(i)) {
+                    const auto idx = co.get_multidimensional_index(i);
+                    so[idx[1] * DV + idx[0]] = co[i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            device float4 * dst4 = (device float4 *) dst;
+            for (int k = tiitg; k < QT * DV4; k += NT) {
+                const int j  = k / DV4;
+                const int d4 = k % DV4;
+                const int jq = jq0 + j;
+                if (jq < M_tot) {
+                    const int iq1 = jq / G;
+                    const int iq2 = ikv2 * G + (jq % G);
+                    const uint64_t rid = ((uint64_t) iq3 * args.ne2 + iq1) * args.ne1 + iq2;
+                    dst4[(rid * DV4 + d4) * NWG + iwg] = ((threadgroup float4 *) so)[k];
+                }
+            }
+        } else {
+            device float * dst_f32 = (device float *) dst;
+            FOR_UNROLL (short i = 0; i < (short) co.get_capacity(); ++i) {
+                if (co.is_valid_element(i)) {
+                    const auto idx = co.get_multidimensional_index(i);
+                    const int  j   = idx[1];
+                    const int  jq  = jq0 + j;
+                    if (jq < M_tot) {
+                        const int iq1 = jq / G;
+                        const int iq2 = ikv2 * G + (jq % G);
+                        const uint64_t rid = ((uint64_t) iq3 * args.ne2 + iq1) * args.ne1 + iq2;
+                        dst_f32[((rid * DV4 + (idx[0] >> 2)) * NWG + iwg) * 4 + (idx[0] & 3)] = co[i];
+                    }
+                }
             }
         }
     }
@@ -737,9 +854,17 @@ template [[host_name("kernel_flash_attn_ext_tensor_rows_f16_dk64_dv64"  )]] kern
 template [[host_name("kernel_flash_attn_ext_tensor_rows_f16_dk128_dv128")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, false, 128, 128, 32, 32, 8>;
 template [[host_name("kernel_flash_attn_ext_tensor_rows_f16_dk256_dv256")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, false, 256, 256, 32, 16, 8>;
 
+template [[host_name("kernel_flash_attn_ext_tensor_rows_qt8_f16_dk64_dv64"  )]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, false, 64,  64,  8, 32, 8>;
+template [[host_name("kernel_flash_attn_ext_tensor_rows_qt8_f16_dk128_dv128")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, false, 128, 128, 8, 32, 8>;
+template [[host_name("kernel_flash_attn_ext_tensor_rows_qt8_f16_dk256_dv256")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, false, 256, 256, 8, 32, 8>;
+
 template [[host_name("kernel_flash_attn_ext_tensor_rows_q8_0_dk64_dv64"  )]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, true, 64,  64,  32, 32, 8>;
 template [[host_name("kernel_flash_attn_ext_tensor_rows_q8_0_dk128_dv128")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, true, 128, 128, 32, 32, 8>;
 template [[host_name("kernel_flash_attn_ext_tensor_rows_q8_0_dk256_dv256")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, true, 256, 256, 32, 16, 8>;
+
+template [[host_name("kernel_flash_attn_ext_tensor_rows_qt8_q8_0_dk64_dv64"  )]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, true, 64,  64,  8, 32, 8>;
+template [[host_name("kernel_flash_attn_ext_tensor_rows_qt8_q8_0_dk128_dv128")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, true, 128, 128, 8, 32, 8>;
+template [[host_name("kernel_flash_attn_ext_tensor_rows_qt8_q8_0_dk256_dv256")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<half, true, 256, 256, 8, 32, 8>;
 
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk64_dv64"  )]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 64,  64>;
@@ -752,6 +877,10 @@ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk576_dv512")]] kernel f
 template [[host_name("kernel_flash_attn_ext_tensor_rows_bf16_dk64_dv64"  )]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<bfloat, false, 64,  64,  32, 32, 8>;
 template [[host_name("kernel_flash_attn_ext_tensor_rows_bf16_dk128_dv128")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<bfloat, false, 128, 128, 32, 32, 8>;
 template [[host_name("kernel_flash_attn_ext_tensor_rows_bf16_dk256_dv256")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<bfloat, false, 256, 256, 32, 16, 8>;
+
+template [[host_name("kernel_flash_attn_ext_tensor_rows_qt8_bf16_dk64_dv64"  )]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<bfloat, false, 64,  64,  8, 32, 8>;
+template [[host_name("kernel_flash_attn_ext_tensor_rows_qt8_bf16_dk128_dv128")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<bfloat, false, 128, 128, 8, 32, 8>;
+template [[host_name("kernel_flash_attn_ext_tensor_rows_qt8_bf16_dk256_dv256")]] kernel flash_attn_ext_tensor_rows_t kernel_flash_attn_ext_tensor_rows<bfloat, false, 256, 256, 8, 32, 8>;
 #endif
 
 #endif // GGML_METAL_HAS_TENSOR

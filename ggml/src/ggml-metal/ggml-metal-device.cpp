@@ -2362,8 +2362,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
         const ggml_tensor * op,
         bool has_sinks,
         bool has_scap,
-        enum ggml_type kv_type) {
+        enum ggml_type kv_type,
+        int32_t qt,
+        int32_t nwg) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+    assert(qt == 8 || qt == 32);
 
     char base[256];
     char name[256];
@@ -2373,17 +2376,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
 
     const char * type = ggml_type_name(kv_type);
 
-    snprintf(base, 256, "kernel_flash_attn_ext_tensor_rows_%s_dk%d_dv%d", type, dk, dv);
-    snprintf(name, 256, "%s_sinks=%d_scap=%d", base, has_sinks, has_scap);
+    snprintf(base, 256, "kernel_flash_attn_ext_tensor_rows%s_%s_dk%d_dv%d", qt == 8 ? "_qt8" : "", type, dk, dv);
+    snprintf(name, 256, "%s_sinks=%d_scap=%d_nwg=%d", base, has_sinks, has_scap, nwg);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_bool(cv, true,      FC_FLASH_ATTN_EXT_TENSOR + 0);
-        ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT_TENSOR + 1);
-        ggml_metal_cv_set_bool(cv, false,     FC_FLASH_ATTN_EXT_TENSOR + 2);
-        ggml_metal_cv_set_bool(cv, has_scap,  FC_FLASH_ATTN_EXT_TENSOR + 3);
+        ggml_metal_cv_set_bool (cv, true,      FC_FLASH_ATTN_EXT_TENSOR + 0);
+        ggml_metal_cv_set_bool (cv, has_sinks, FC_FLASH_ATTN_EXT_TENSOR + 1);
+        ggml_metal_cv_set_bool (cv, false,     FC_FLASH_ATTN_EXT_TENSOR + 2);
+        ggml_metal_cv_set_bool (cv, has_scap,  FC_FLASH_ATTN_EXT_TENSOR + 3);
+        ggml_metal_cv_set_int32(cv, nwg,       FC_FLASH_ATTN_EXT_TENSOR + 4);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

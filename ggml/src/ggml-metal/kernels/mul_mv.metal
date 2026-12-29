@@ -845,7 +845,7 @@ void kernel_mul_mv_ext_q4_f32_impl(
     }
 
     // reduce only the threads in each row
-    for (short ir1 = 0; ir1 < r1ptg; ++ir1) {
+    FOR_UNROLL (short ir1 = 0; ir1 < r1ptg; ++ir1) {
         if (nxpsg >= 32) {
             sumf[ir1] += simd_shuffle_down(sumf[ir1], 16);
         }
@@ -861,15 +861,12 @@ void kernel_mul_mv_ext_q4_f32_impl(
         if (nxpsg >= 2) {
             sumf[ir1] += simd_shuffle_down(sumf[ir1],  1);
         }
-
-        //sumf[ir1] = simd_sum(sumf[ir1]);
     }
 
-    if (tx == 0) {
-        for (short ir1 = 0; ir1 < r1ptg && i11 + ir1 < args.ne11; ++ir1) {
-            device float * dst_f32 = (device float *) dst + (uint64_t)i1m*args.ne0*args.ne1 + (uint64_t)(i11 + ir1)*args.ne0;
-
-            if (i01 < args.ne01) {
+    if (tx == 0 && i01 < args.ne01) {
+        FOR_UNROLL (short ir1 = 0; ir1 < r1ptg; ++ir1) {
+            if (i11 + ir1 < args.ne11) {
+                device float * dst_f32 = (device float *) dst + (uint64_t)i1m*args.ne0*args.ne1 + (uint64_t)(i11 + ir1)*args.ne0;
                 dst_f32[i01] = sumf[ir1];
             }
         }
@@ -952,7 +949,7 @@ void kernel_mul_mv_ext_q4x4_f32_impl(
         }
     }
 
-    for (short ir1 = 0; ir1 < r1ptg; ++ir1) {
+    FOR_UNROLL (short ir1 = 0; ir1 < r1ptg; ++ir1) {
         if (nxpsg >= 32) {
             sumf[ir1] += simd_shuffle_down(sumf[ir1], 16);
         }
@@ -968,15 +965,12 @@ void kernel_mul_mv_ext_q4x4_f32_impl(
         if (nxpsg >= 2) {
             sumf[ir1] += simd_shuffle_down(sumf[ir1],  1);
         }
-
-        //sumf[ir1] = simd_sum(sumf[ir1]);
     }
 
-    if (tx == 0) {
-        for (short ir1 = 0; ir1 < r1ptg && i11 + ir1 < args.ne11; ++ir1) {
-            device float * dst_f32 = (device float *) dst + (uint64_t)i1m*args.ne0*args.ne1 + (uint64_t)(i11 + ir1)*args.ne0;
-
-            if (i01 < args.ne01) {
+    if (tx == 0 && i01 < args.ne01) {
+        FOR_UNROLL (short ir1 = 0; ir1 < r1ptg; ++ir1) {
+            if (i11 + ir1 < args.ne11) {
+                device float * dst_f32 = (device float *) dst + (uint64_t)i1m*args.ne0*args.ne1 + (uint64_t)(i11 + ir1)*args.ne0;
                 dst_f32[i01] = sumf[ir1];
             }
         }

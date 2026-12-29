@@ -229,7 +229,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         const struct ggml_tensor * op,
         bool has_sinks,
         bool has_scap,
-        enum ggml_type kv_type);
+        enum ggml_type kv_type,
+        int32_t qt,
+        int32_t nwg);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         ggml_metal_library_t lib,

@@ -126,7 +126,7 @@ static bool ggml_metal_op_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
     return step > 0 && src0->ne[0] % step == 0 && src0->nb[0] == ggml_type_size(src0->type);
 }
 
-// the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels (measured on an M3 Ultra)
+// the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels
 static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
@@ -135,9 +135,12 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
             return 5;
         case GGML_TYPE_BF16:
             return 2;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            return 4;
         case GGML_TYPE_F16:
         case GGML_TYPE_Q2_0:
-        case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q2_K:

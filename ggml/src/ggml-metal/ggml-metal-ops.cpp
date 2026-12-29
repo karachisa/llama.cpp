@@ -3869,6 +3869,8 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
            op->src[0]->type == GGML_TYPE_Q5_0 ||
            op->src[0]->type == GGML_TYPE_Q5_1 ||
            op->src[0]->type == GGML_TYPE_Q8_0 ||
+           op->src[0]->type == GGML_TYPE_Q5_K ||
+           op->src[0]->type == GGML_TYPE_Q6_K ||
            op->src[0]->type == GGML_TYPE_MXFP4 ||
            op->src[0]->type == GGML_TYPE_IQ4_NL ||
            false) && (ne11 >= 2 && ne11 <= 8)
@@ -3876,8 +3878,10 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
          (
           (
            op->src[0]->type == GGML_TYPE_Q4_K ||
-           op->src[0]->type == GGML_TYPE_Q5_K ||
-           op->src[0]->type == GGML_TYPE_Q6_K ||
+           false) && (ne11 >= 3 && ne11 <= 8)
+         ) ||
+         (
+          (
            op->src[0]->type == GGML_TYPE_Q2_K ||
            op->src[0]->type == GGML_TYPE_Q3_K ||
            false) && (ne11 >= 4 && ne11 <= 8)
@@ -4474,15 +4478,18 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor_rows(const ggml_tensor * op,
 
     const int64_t ne01 = op->src[0]->ne[1];
     const int64_t ne02 = op->src[0]->ne[2];
-    const int64_t ne03 = op->src[0]->ne[3];
     const int64_t ne12 = op->src[1]->ne[2];
     if (ne12 <= 0 || ne02 % ne12 != 0) {
         return false;
     }
-    const int64_t gqa  = ne02 / ne12;
+    const int64_t gqa   = ne02 / ne12;
+    const int64_t m_tot = ne01 * gqa;
+    if (m_tot < 8) {
+        return false;
+    }
 
-    const int64_t qt   = 32;
-    const int64_t c    = dk >= 256 ? 16 : 32;
+    const int64_t qt   = m_tot <= 16 ? 8 : 32;
+    const int64_t c    = (dk >= 256 && qt > 8) ? 16 : 32;
     const size_t  smem = GGML_PAD(
         (size_t) (qt + c)*dk*sizeof(ggml_fp16_t) +
         (size_t) qt*c*(sizeof(float) + sizeof(ggml_fp16_t)) +
@@ -4491,11 +4498,9 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor_rows(const ggml_tensor * op,
         return false;
     }
 
-    const int64_t m_tot = ne01 * gqa;
-    const int64_t ntg   = ((m_tot + qt - 1) / qt) * ne12 * ne03;
-
-    // keep single-token decode (nb=1, n_slices=1) on fa_vec with split-KV (nwg=32)
-    return m_tot >= 16 && ntg >= 16;
+    // Small grids (e.g. decode/MTP nb=1, gqa=8, n_slices=1..4) use split-KV (nwg=32)
+    // to saturate the GPU while folding GQA heads so K/V are read and dequantized once
+    return true;
 }
 
 // returns the n_kv_max hint if the sparse path is available for this op, or 0 otherwise
@@ -5134,9 +5139,15 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     if (!use_sparse && ggml_metal_op_flash_attn_ext_use_tensor_rows(op, props_dev)) {
         // GQA-folded Metal 4 tensor_ops kernel reading directly through kv_rows
-        const int qt  = 32;
-        const int c   = ne00 >= 256 ? 16 : 32;
-        const int nsg = 8;
+        const int64_t gqa   = ne02 / ne12;
+        const int64_t m_tot = ne01 * gqa;
+        const int     qt    = m_tot <= 16 ? 8 : 32;
+        const int     c     = (ne00 >= 256 && qt > 8) ? 16 : 32;
+        const int     nsg   = 8;
+
+        const int64_t ntg_x    = (m_tot + qt - 1) / qt;
+        const int64_t ntg_base = ntg_x * ne12 * ne03;
+        const int32_t nwg      = (ntg_base < 64 && ne11_attn >= 128) ? 32 : 1;
 
         const ggml_type kv_src_type = op->src[1]->type;
         const int32_t ns10 = (int32_t) (nb11_attn / nb10_attn);
@@ -5182,7 +5193,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             (size_t) qt*c*(sizeof(float) + sizeof(ggml_fp16_t)) +
             (size_t) qt*sizeof(float) + sizeof(int32_t), 16);
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_tensor_rows(lib, op, has_sinks, has_scap, kv_src_type);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_tensor_rows(lib, op, has_sinks, has_scap, kv_src_type, qt, nwg);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
@@ -5195,14 +5206,38 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(kv_rows), 6);
-        ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
 
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+        if (nwg == 1) {
+            ggml_metal_encoder_set_buffer(enc, bid_dst, 7);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ntg_x, ne12, ne03, 32, nsg, 1);
+        } else {
+            assert(ggml_metal_op_flash_attn_ext_extra_tmp(op) != 0);
 
-        const int64_t gqa   = ne02 / ne12;
-        const int64_t m_tot = ne01 * gqa;
+            GGML_ASSERT(ne01*ne02*ne03 == ne1*ne2*ne3);
+            GGML_ASSERT((uint64_t) ne1*ne2*ne3 <= (1u << 31));
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, (m_tot + qt - 1)/qt, ne12, ne03, 32, nsg, 1);
+            ggml_metal_encoder_set_buffer(enc, bid_tmp, 7);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ntg_x, ne12, ne03*nwg, 32, nsg, 1);
+
+            ggml_metal_op_concurrency_reset(ctx);
+
+            const int32_t nrows = ne1*ne2*ne3;
+
+            ggml_metal_kargs_flash_attn_ext_vec_reduce args0 = {
+                nrows,
+            };
+
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(lib, op, ne20, nwg);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline0);
+            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, 32*nwg, 1, 1);
+        }
     } else if (!use_sparse && ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor)) {
         // tensor API kernel
         const int nqptg = ne00 >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG; // queries per threadgroup

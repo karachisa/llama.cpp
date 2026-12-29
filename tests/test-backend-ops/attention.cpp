@@ -721,6 +721,60 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 };
 
+// kv_rows with mid-array all-(-1) chunks and optional sinks (regression test for safe per-chunk skipping and split-KV)
+struct test_flash_attn_ext_kv_rows_holes : public test_flash_attn_ext_kv_rows {
+    const bool sinks;
+
+    test_flash_attn_ext_kv_rows_holes(int64_t hs, int64_t nh, int64_t gqa, int64_t n_cells, int64_t kv,
+                                      int64_t nb, int64_t n_slices, ggml_type type_KV, bool sinks = false, bool empty_slice = false)
+        : test_flash_attn_ext_kv_rows(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice), sinks(sinks) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext_kv_rows::vars() + ",holes=1,sinks=" + std::to_string((int) sinks);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext_kv_rows::build_graph(ctx);
+        if (sinks) {
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
+            ggml_set_name(s, "s");
+            ggml_flash_attn_ext_set_sinks(out, s);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_kv_rows::initialize_tensors(ctx);
+        // punch multi-chunk all-(-1) holes before trailing valid cells (mimicking ungrouped top_k_rows dead picks + extra tail)
+        for (int64_t s = 0; s < n_slices - empty_slice; ++s) {
+            for (int64_t i = 0; i < kv; ++i) {
+                const int64_t blk = i / 32;
+                if (blk == 1 || blk == 2 || blk == 4 || (i >= kv - 64 && i < kv - 3)) {
+                    rows[s*kv + i] = -1;
+                }
+            }
+        }
+        ggml_tensor * r = ggml_get_tensor(ctx, "r");
+        ggml_backend_tensor_set(r, rows.data(), 0, rows.size()*sizeof(int32_t));
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> h(ggml_nelements(m));
+        ggml_backend_tensor_get(m, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+        for (int64_t s = 0; s < n_slices; ++s) {
+            for (int64_t j = 0; j < nb; ++j) {
+                for (int64_t i = 0; i < kv; ++i) {
+                    if (rows[s*kv + i] < 0) {
+                        h[(s*nb + j)*kv + i] = ggml_fp32_to_fp16(-INFINITY);
+                    }
+                }
+            }
+        }
+        ggml_backend_tensor_set(m, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+        if (sinks) {
+            init_tensor_uniform(ggml_get_tensor(ctx, "s"), -5.0f, 5.0f);
+        }
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += bias[bias_idxs[key, query], head, query]
 struct test_flash_attn_ext_bias_indexed : public test_case {
     const int64_t hs;
@@ -1813,6 +1867,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 3000, 2304, nb, 16, type_KV));
         }
     }
+    // MTP / decode QSA unpadded kv=2051 with mid-array -1 holes, empty slices, and sinks
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows_holes(256, 2, 8, 4096, 2051, 1, 4, type_KV, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows_holes(256, 2, 8, 4096, 2051, 1, 4, type_KV, true,  true));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows_holes(256, 2, 8, 4096, 2051, 8, 4, type_KV, true,  false));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows_holes(128, 2, 8, 4096,  515, 1, 2, type_KV, true,  false));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows_holes( 64, 2, 8, 4096,  515, 1, 2, type_KV, true,  false));
+    }
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (bool kv_rows : {false, true}) {
@@ -2242,11 +2304,17 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // qwen4exp QSA flash attention over K/V row lists. A token's list holds 512 pools of 4 cells and a 3-cell tail,
     // padded to 2304 rows. A prompt shares one list per 8 tokens, 8 times as long.
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 2304, 1, 1));   // 32k decode
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 2051, 1, 4));   // 32k MTP n_max=3 (unpadded)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 2304, 1, 4));   // 32k MTP n_max=3 (padded)
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 2304, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16)); // dense, same length
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 18432, 8, 64)); // 32k prefill, 512 tokens
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 512, 6144, 8, 64));    // first prompt: 128 pools, mostly padding
     // the same with a quantized cache
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 2051, 1, 1, GGML_TYPE_Q8_0));   // 32k decode (unpadded)
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 2304, 1, 1, GGML_TYPE_Q8_0));   // 32k decode
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 2051, 1, 4, GGML_TYPE_Q8_0));   // 32k MTP n_max=3 (unpadded)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 2304, 1, 4, GGML_TYPE_Q8_0));   // 32k MTP n_max=3 (padded)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 512, 6144, 8, 64, GGML_TYPE_Q8_0));    // first prompt: mostly -1 padding
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8704, 18432, 8, 64, GGML_TYPE_Q8_0));  // 8k prefill
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 18432, 8, 64, GGML_TYPE_Q8_0)); // 32k prefill
 
