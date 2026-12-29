@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <limits>
 #include <cmath>
+#include <unordered_map>
 
 // threadgroups needed to fill the GPU
 // TODO: dedup
@@ -113,6 +114,22 @@ struct ggml_metal_op {
     bool use_capture;
 
     int debug_graph;
+
+    // GET_ROWS nodes deferred directly into a single downstream LIGHTNING_INDEXER in this encoder
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> deferred_indexer_get_rows;
+
+    int get_raw_idx(int i) const {
+        assert(i >= 0 && i < (int) idxs.size());
+        return idxs[i];
+    }
+
+    int get_idx_end() const {
+        return idx_end;
+    }
+
+    const ggml_cgraph * get_graph() const {
+        return gf;
+    }
 
 private:
     ggml_cgraph * gf;
@@ -1526,6 +1543,163 @@ int ggml_metal_op_cumsum(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static bool ggml_metal_indexer_supports_k_type(ggml_type type, const ggml_metal_device_props * props_dev) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_F8_E4M3:
+            return true;
+        case GGML_TYPE_BF16:
+            return props_dev->has_bfloat;
+        default:
+            return false;
+    }
+}
+
+static bool ggml_metal_tensors_may_alias(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b) {
+        return false;
+    }
+    const ggml_tensor * ba = a;
+    while (ba->view_src) {
+        ba = ba->view_src;
+    }
+    const ggml_tensor * bb = b;
+    while (bb->view_src) {
+        bb = bb->view_src;
+    }
+    if (ba->buffer != bb->buffer) {
+        return false;
+    }
+    if (ba == bb) {
+        return true;
+    }
+    if (!ba->data || !bb->data) {
+        return true;
+    }
+    const uintptr_t a0 = (uintptr_t) ba->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(ba);
+    const uintptr_t b0 = (uintptr_t) bb->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(bb);
+    return a0 < b1 && b0 < a1;
+}
+
+static bool ggml_metal_is_noop_op(ggml_op op) {
+    return op == GGML_OP_NONE || op == GGML_OP_RESHAPE || op == GGML_OP_VIEW ||
+           op == GGML_OP_TRANSPOSE || op == GGML_OP_PERMUTE;
+}
+
+// Check whether a GET_ROWS node feeds a single downstream LIGHTNING_INDEXER in the same encoder
+// (directly or via one RESHAPE) with no intervening writes aliasing the source key/index buffers.
+static const ggml_tensor * ggml_metal_find_fused_lightning_indexer(ggml_metal_op_t ctx, int idx) {
+    const ggml_tensor * gr = ctx->node(idx);
+    if (!gr || gr->op != GGML_OP_GET_ROWS || gr->view_src != nullptr) {
+        return nullptr;
+    }
+    if ((gr->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return nullptr;
+    }
+
+    const ggml_tensor * k_src = gr->src[0];
+    const ggml_tensor * i_src = gr->src[1];
+    if (!k_src || !i_src) {
+        return nullptr;
+    }
+
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    if (!ggml_metal_indexer_supports_k_type(k_src->type, props_dev)) {
+        return nullptr;
+    }
+    if (k_src->ne[0] != OP_LIGHTNING_INDEXER_DK || k_src->ne[2] != 1 || k_src->ne[3] != 1) {
+        return nullptr;
+    }
+    if (k_src->nb[0] != ggml_type_size(k_src->type)) {
+        return nullptr;
+    }
+    if (i_src->type != GGML_TYPE_I32 || !ggml_is_contiguous(i_src) ||
+        i_src->ne[1] != 1 || i_src->ne[2] != 1 || i_src->ne[3] != 1 ||
+        i_src->nb[0] != sizeof(int32_t)) {
+        return nullptr;
+    }
+
+    const ggml_cgraph * gf = ctx->get_graph();
+    const int gi_start = ctx->get_raw_idx(idx) + 1;
+    const int gi_end   = ctx->get_idx_end();
+
+    const ggml_tensor * rh = nullptr;
+    const ggml_tensor * li = nullptr;
+
+    for (int gi = gi_start; gi < gf->n_nodes; ++gi) {
+        const ggml_tensor * cand = gf->nodes[gi];
+        bool uses_gr = false;
+        bool uses_rh = false;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (cand->src[s] == gr) {
+                uses_gr = true;
+            }
+            if (rh && cand->src[s] == rh) {
+                uses_rh = true;
+            }
+        }
+
+        if (gi >= gi_end) {
+            if (uses_gr || uses_rh) {
+                return nullptr;
+            }
+            continue;
+        }
+
+        if (uses_gr || uses_rh) {
+            if (!li && cand->op == GGML_OP_RESHAPE && !rh && uses_gr && !uses_rh &&
+                cand->src[0] == gr && ggml_is_contiguous(cand) &&
+                (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                cand->ne[0] == OP_LIGHTNING_INDEXER_DK && cand->ne[1] == 1 &&
+                cand->ne[2] == i_src->ne[0] && cand->ne[3] == 1) {
+                rh = cand;
+                continue;
+            }
+
+            const ggml_tensor * key_in = rh ? rh : gr;
+            if (!li && cand->op == GGML_OP_LIGHTNING_INDEXER && cand->src[1] == key_in &&
+                (cand->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !ggml_is_empty(cand) &&
+                cand->src[0] != key_in && cand->src[2] != key_in && cand->src[3] != key_in &&
+                cand->src[0] != gr && cand->src[2] != gr && cand->src[3] != gr &&
+                cand->src[0]->type == GGML_TYPE_F32 &&
+                cand->src[2]->type == GGML_TYPE_F32 &&
+                cand->src[3]->type == GGML_TYPE_F16 &&
+                cand->type == GGML_TYPE_F32 &&
+                cand->src[0]->ne[0] == OP_LIGHTNING_INDEXER_DK &&
+                cand->src[0]->ne[3] == 1 &&
+                cand->src[1]->ne[0] == OP_LIGHTNING_INDEXER_DK &&
+                cand->src[1]->ne[1] == 1 &&
+                cand->src[1]->ne[2] == i_src->ne[0] &&
+                cand->src[1]->ne[3] == 1) {
+                if (!ggml_metal_tensors_may_alias(cand, k_src) &&
+                    !ggml_metal_tensors_may_alias(cand, i_src)) {
+                    li = cand;
+                    continue;
+                }
+            }
+
+            return nullptr;
+        }
+
+        if (!li && !ggml_metal_is_noop_op(cand->op) && !ggml_is_empty(cand)) {
+            if (ggml_metal_tensors_may_alias(cand, k_src) ||
+                ggml_metal_tensors_may_alias(cand, i_src)) {
+                return nullptr;
+            }
+        }
+    }
+
+    return li;
+}
+
 int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
@@ -1535,6 +1709,10 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
             if (fid == GGML_METAL_FUSION_SSM_CONV_REPLAY || fid == GGML_METAL_FUSION_PLE_CONV_REPLAY) {
                 return ggml_metal_op_conv_state_fused(ctx, idx, fusion, n);
             }
+        }
+        if (const ggml_tensor * li = ggml_metal_find_fused_lightning_indexer(ctx, idx)) {
+            ctx->deferred_indexer_get_rows[li] = ctx->node(idx);
+            return 1;
         }
     }
 
@@ -1697,6 +1875,22 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * k = op->src[1];
     const ggml_tensor * w = op->src[2];
     const ggml_tensor * m = op->src[3];
+    const ggml_tensor * idx_t = nullptr;
+
+    auto it_gr = ctx->deferred_indexer_get_rows.find(op);
+    if (it_gr != ctx->deferred_indexer_get_rows.end()) {
+        const ggml_tensor * gr = it_gr->second;
+        k     = gr->src[0];
+        idx_t = gr->src[1];
+        ctx->deferred_indexer_get_rows.erase(it_gr);
+    }
+
+    const bool has_idx = (idx_t != nullptr);
+    const int32_t n_kv = has_idx ? (int32_t) idx_t->ne[0] : (int32_t) k->ne[2];
+    const int32_t n_k_rows = has_idx ? (int32_t) k->ne[1] : n_kv;
+    const uint64_t nbk2 = has_idx ? k->nb[1] : k->nb[2];
+    const uint64_t nbk3 = has_idx ? 0 : k->nb[3];
+    const uint64_t nbi0 = has_idx ? idx_t->nb[0] : 0;
 
     GGML_ASSERT(q->type == GGML_TYPE_F32);
     GGML_ASSERT(k->type == GGML_TYPE_F32  ||
@@ -1715,20 +1909,22 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
 
     ggml_metal_kargs_lightning_indexer args = {
-        /*.n_kv      =*/ (int32_t) k->ne[2],
+        /*.n_kv      =*/ n_kv,
         /*.n_batch   =*/ (int32_t) q->ne[2],
         /*.mask_ne3  =*/ (int32_t) m->ne[3],
+        /*.n_k_rows  =*/ n_k_rows,
         /*.nb1       =*/ op->nb[1],
         /*.nb3       =*/ op->nb[3],
         /*.nbq1      =*/ q->nb[1],
         /*.nbq2      =*/ q->nb[2],
         /*.nbq3      =*/ q->nb[3],
-        /*.nbk2      =*/ k->nb[2],
-        /*.nbk3      =*/ k->nb[3],
+        /*.nbk2      =*/ nbk2,
+        /*.nbk3      =*/ nbk3,
         /*.nbw1      =*/ w->nb[1],
         /*.nbw3      =*/ w->nb[3],
         /*.nbm1      =*/ m->nb[1],
         /*.nbm3      =*/ m->nb[3],
+        /*.nbi0      =*/ nbi0,
     };
 
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);
@@ -1736,16 +1932,17 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(has_idx ? idx_t : q), 6);
 
     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
     const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
 
-    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op);
+    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, has_idx);
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc,
-            (k->ne[2] + nkptg - 1)/nkptg,
+            (n_kv + nkptg - 1)/nkptg,
             (q->ne[2] + nbptg - 1)/nbptg,
             q->ne[3], 32, nsg, 1);
 
@@ -1870,16 +2067,26 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-static bool ggml_metal_op_top_k_rows_use_smem(const ggml_tensor * op) {
+static int64_t ggml_metal_op_top_k_rows_n_words(const ggml_tensor * op) {
     const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    const ggml_tensor * score  = op->src[1];
+    const ggml_tensor * blocks = op->src[2];
+    const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+    if (n_pick <= 0) {
+        return 0;
+    }
+    const int64_t ppw = op->type == GGML_TYPE_I32 ? 32 : (n_group <= 8 ? 4 : (n_group <= 16 ? 2 : 1));
+    return (n_pick + ppw - 1) / ppw;
+}
+
+static bool ggml_metal_op_top_k_rows_use_smem(const ggml_tensor * op) {
     const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
     if (n_group <= 1) {
         return false;
     }
-    const ggml_tensor * score  = op->src[1];
-    const ggml_tensor * blocks = op->src[2];
-    const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
-    return n_pick > 0 && n_pick <= OP_TOP_K_ROWS_SMEM_MAX_PICK;
+    const int64_t n_words = ggml_metal_op_top_k_rows_n_words(op);
+    return n_words > 0 && (size_t) n_words * sizeof(uint32_t) <= OP_TOP_K_ROWS_SMEM_MAX_BYTES;
 }
 
 size_t ggml_metal_op_custom_extra(const ggml_tensor * op) {
@@ -1888,23 +2095,20 @@ size_t ggml_metal_op_custom_extra(const ggml_tensor * op) {
         if (ggml_is_empty(op)) {
             return 0;
         }
-        const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
         const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
         if (n_group <= 1 || ggml_metal_op_top_k_rows_use_smem(op)) {
             return 0;
         }
-        const ggml_tensor * top_k  = op->src[0];
-        const ggml_tensor * score  = op->src[1];
-        const ggml_tensor * blocks = op->src[2];
-        const int64_t n_pick   = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
-        if (n_pick <= 0) {
+        const ggml_tensor * top_k = op->src[0];
+        const int64_t n_words = ggml_metal_op_top_k_rows_n_words(op);
+        if (n_words <= 0) {
             return 0;
         }
         const int64_t n_grp1   = (top_k->ne[1] + n_group - 1)/n_group;
         const int64_t n_groups = n_grp1*top_k->ne[2]*top_k->ne[3];
         const size_t  base     = ggml_nbytes(op);
         const size_t  aligned  = GGML_PAD(base, 16);
-        return (aligned - base) + (size_t) n_groups*(size_t) n_pick*sizeof(uint32_t);
+        return (aligned - base) + (size_t) n_groups*(size_t) n_words*sizeof(uint32_t);
     }
     return 0;
 }
@@ -1945,7 +2149,14 @@ static int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
     const bool has_blocks = blocks != nullptr;
     const bool has_extra  = extra  != nullptr;
     const bool grouped    = n_group > 1;
-    const bool use_smem   = ggml_metal_op_top_k_rows_use_smem(op);
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    int64_t n_top_pow2 = 1;
+    while (n_top_pow2 < n_top && n_top_pow2 <= 4096) {
+        n_top_pow2 <<= 1;
+    }
+    const bool use_sort_smem = !grouped && n_top <= 4096 &&
+        GGML_PAD((size_t) n_top_pow2 * sizeof(int32_t), 16) <= props_dev->max_theadgroup_memory_size;
+    const bool use_smem   = grouped ? ggml_metal_op_top_k_rows_use_smem(op) : use_sort_smem;
 
     const ggml_metal_buffer_id bid_dst   = ggml_metal_get_buffer_id(op);
     const ggml_metal_buffer_id bid_top_k = ggml_metal_get_buffer_id(top_k);
@@ -1991,17 +2202,25 @@ static int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, bid_dst, 5);
 
     if (grouped) {
+        const int64_t n_words = ggml_metal_op_top_k_rows_n_words(op);
         ggml_metal_buffer_id bid_scratch = bid_dst;
         if (!use_smem) {
             bid_scratch.offs += GGML_PAD(ggml_nbytes(op), 16);
         }
         ggml_metal_encoder_set_buffer(enc, bid_scratch, 6);
 
-        const size_t smem = use_smem ? GGML_PAD(std::max<size_t>(1, (size_t) n_pick)*sizeof(uint32_t), 16) : 16;
+        const size_t smem = use_smem ? GGML_PAD(std::max<size_t>(1, (size_t) n_words)*sizeof(uint32_t), 16) : 16;
         GGML_ASSERT(256 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
         ggml_metal_encoder_dispatch_threadgroups(enc, n_grp1, ne2, ne3, 256, 1, 1);
+    } else if (use_sort_smem) {
+        const int max_nth = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+        const int nth = (n_top_pow2 <= 32 && n_res <= 256) ? 32 : std::min(256, max_nth);
+        const size_t smem = GGML_PAD(std::max<size_t>(1, (size_t) n_top_pow2)*sizeof(int32_t), 16);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, ne1, ne2*ne3, nth, 1, 1);
     } else {
         const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         const size_t smem = GGML_PAD(std::max<size_t>(1, (size_t) n_top)*sizeof(int32_t), 16);
@@ -4557,6 +4776,12 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
 
     // the sparse path dequantizes the KV inline for all batch sizes
     if (ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
+        return 0;
+    }
+
+    // the kv_rows vec path dequantizes inline and never uses the F16 KV buffer;
+    // keep the dense path reservation to avoid cross-batch graph reallocations
+    if (op->src[5] != nullptr && !ggml_metal_op_flash_attn_ext_dequant_kv(op)) {
         return 0;
     }
 

@@ -147,7 +147,7 @@
 #define FC_GROUP_NORM                  2500
 #define FC_TOP_K_ROWS                  2600
 
-#define OP_TOP_K_ROWS_SMEM_MAX_PICK    4096
+#define OP_TOP_K_ROWS_SMEM_MAX_BYTES   24576
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1425,6 +1425,7 @@ typedef struct {
     int32_t  n_kv;
     int32_t  n_batch;
     int32_t  mask_ne3;
+    int32_t  n_k_rows;
     uint64_t nb1;
     uint64_t nb3;
     uint64_t nbq1;
@@ -1436,6 +1437,7 @@ typedef struct {
     uint64_t nbw3;
     uint64_t nbm1;
     uint64_t nbm3;
+    uint64_t nbi0;
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {
