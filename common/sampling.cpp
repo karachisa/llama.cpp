@@ -543,7 +543,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .rej_cand     = */ {},
         /* .rng          = */ gsmpl->rng,
     };
-    res->cur_p.data = gsmpl->cur_p.data ? res->cur.data() : nullptr;
+    res->cur_p.data = gsmpl->cur_p.data ? res->cur.data() + (gsmpl->cur_p.data - gsmpl->cur.data()) : nullptr;
     return res;
 }
 
@@ -563,7 +563,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->prev       = src->prev;
     dst->cur        = src->cur;
     dst->cur_p      = src->cur_p;
-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    dst->cur_p.data = src->cur_p.data ? dst->cur.data() + (src->cur_p.data - src->cur.data()) : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
 }
@@ -657,7 +657,7 @@ static llama_token common_sampler_sample_nosync(struct common_sampler * gsmpl, s
     }
 
     bool used_fast_path = false;
-    if (!rbudget && !apply_grammar_first &&
+    if (!rbudget && !apply_grammar_first && gsmpl->params.n_probs == 0 &&
             llama_get_sampled_probs_ith(ctx, idx) == nullptr &&
             llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
         const float * logits = llama_get_logits_ith(ctx, idx);

@@ -2270,9 +2270,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        discard(-1);
-
         if (batch.size() == 0) {
+            discard(-1);
             return true;
         }
 
@@ -2282,6 +2281,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return false;
         }
 
+        discard(-1);
         return true;
     }
 
@@ -2591,7 +2591,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
 
-                discard(-1);
                 fused_batch = true;
             } else {
                 if (!flush()) {
@@ -2635,7 +2634,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                if (i == 0 && fused_batch) {
+                    // fused catch-up + Draft 1 failed (e.g. tight KV pool); preserve accepted history via standalone flush
+                    batch.clear();
+                    flush();
+                }
                 break;
+            }
+            if (i == 0 && fused_batch) {
+                discard(-1);
             }
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the
@@ -4024,14 +4031,18 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     }
 }
 
-void common_speculative_flush(common_speculative * spec) {
+bool common_speculative_flush(common_speculative * spec) {
     if (spec == nullptr) {
-        return;
+        return true;
     }
 
+    bool ok = true;
     for (auto & impl : spec->impls) {
-        impl->flush();
+        if (!impl->flush()) {
+            ok = false;
+        }
     }
+    return ok;
 }
 
 void common_speculative_discard(common_speculative * spec, llama_seq_id seq_id) {

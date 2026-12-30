@@ -7,7 +7,7 @@
 
 #include "ggml-cpp.h"
 
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 
@@ -164,14 +164,21 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
 
     float bucket_low  = -10.0f;
     float bucket_high =  10.0f;
-    if (max_l > min_l) {
+    if (std::isfinite(min_l) && std::isfinite(max_l) && max_l > min_l) {
         bucket_high = max_l;
         bucket_low  = std::max(min_l, max_l - 24.0f);
-        if (bucket_high - bucket_low < 1e-6f) {
+        const float span = bucket_high - bucket_low;
+        if (!std::isfinite(span) || span < 1e-6f) {
             bucket_low = bucket_high - 1.0f;
         }
     }
-    const float bucket_scale = nbuckets / (bucket_high - bucket_low);
+    const float bucket_span = bucket_high - bucket_low;
+    if (!std::isfinite(bucket_span) || bucket_span <= 0.0f) {
+        res.assign(cur.data, cur.data + cur.size);
+        std::partial_sort(res.begin(), res.begin() + std::min<size_t>(npartial, res.size()), res.end(), comp);
+        return;
+    }
+    const float bucket_scale = nbuckets / bucket_span;
     const float bucket_inter = -bucket_low * bucket_scale;
 
     std::vector<uint8_t> bucket_idx(cur.size);
@@ -180,13 +187,13 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
     for (size_t i = 0; i < cur.size; ++i) {
         const float val = cur.data[i].logit;
         int ib;
-        if (val <= bucket_low) {
+        if (!(val > bucket_low)) {
             ib = 0;
         } else if (val >= bucket_high) {
             ib = nbuckets - 1;
         } else {
-            ib = int(bucket_scale * val + bucket_inter);
-            ib = std::max(0, std::min(nbuckets - 1, ib));
+            const float f = bucket_scale * val + bucket_inter;
+            ib = std::isfinite(f) ? std::max(0, std::min(nbuckets - 1, int(f))) : 0;
         }
         bucket_idx[i] = (uint8_t) ib;
         ++histo[ib];
@@ -261,13 +268,13 @@ static void llama_token_data_array_partial_sort_inplace(llama_token_data_array *
     if (npartial == 1) {
         size_t best_i = 0;
         float  best_l = cur_p->data[0].logit;
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
         static_assert(sizeof(llama_token_data) == 12 && offsetof(llama_token_data, logit) == 4, "unexpected llama_token_data layout");
         size_t i = 1;
         const size_t n = cur_p->size;
         for (; i + 4 <= n; i += 4) {
             float32x4x3_t v = vld3q_f32(reinterpret_cast<const float *>(cur_p->data + i));
-            if (__builtin_expect(vmaxvq_f32(v.val[1]) > best_l, 0)) {
+            if (__builtin_expect(vmaxnmvq_f32(v.val[1]) > best_l, 0)) {
                 for (size_t j = 0; j < 4; ++j) {
                     if (cur_p->data[i + j].logit > best_l) {
                         best_l = cur_p->data[i + j].logit;
@@ -297,7 +304,7 @@ static void llama_token_data_array_partial_sort_inplace(llama_token_data_array *
     }
 
     if (npartial <= 128) {
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
         if (cur_p->size > 512 && (size_t) npartial < cur_p->size) {
             static_assert(sizeof(llama_token_data) == 12 && offsetof(llama_token_data, logit) == 4, "unexpected llama_token_data layout");
             llama_token_data heap[128];
@@ -313,7 +320,7 @@ static void llama_token_data_array_partial_sort_inplace(llama_token_data_array *
 
             for (; i + 4 <= n; i += 4) {
                 float32x4x3_t v = vld3q_f32(reinterpret_cast<const float *>(cur_p->data + i));
-                if (__builtin_expect(vmaxvq_f32(v.val[1]) >= thresh, 0)) {
+                if (__builtin_expect(vmaxnmvq_f32(v.val[1]) >= thresh, 0)) {
                     for (size_t j = 0; j < 4; ++j) {
                         const auto & elem = cur_p->data[i + j];
                         if (elem.logit > thresh || (elem.logit == thresh && elem.id < heap[0].id)) {
@@ -1213,12 +1220,12 @@ static void llama_sampler_greedy_apply(struct llama_sampler * /*smpl*/, llama_to
     }
     size_t best_i = 0;
     float  best_l = cur_p->data[0].logit;
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
     size_t i = 1;
     const size_t n = cur_p->size;
     for (; i + 4 <= n; i += 4) {
         float32x4x3_t v = vld3q_f32(reinterpret_cast<const float *>(cur_p->data + i));
-        if (__builtin_expect(vmaxvq_f32(v.val[1]) > best_l, 0)) {
+        if (__builtin_expect(vmaxnmvq_f32(v.val[1]) > best_l, 0)) {
             for (size_t j = 0; j < 4; ++j) {
                 if (cur_p->data[i + j].logit > best_l) {
                     best_l = cur_p->data[i + j].logit;
@@ -1955,15 +1962,15 @@ static void llama_sampler_min_p_apply(struct llama_sampler * smpl, llama_token_d
 
         float max_logit = -FLT_MAX;
         const size_t n = cur_p->size;
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
         size_t i = 0;
         if (n >= 4) {
             float32x4_t vmax = vdupq_n_f32(-FLT_MAX);
             for (; i + 4 <= n; i += 4) {
                 float32x4x3_t v = vld3q_f32(reinterpret_cast<const float *>(cur_p->data + i));
-                vmax = vmaxq_f32(vmax, v.val[1]);
+                vmax = vmaxnmq_f32(vmax, v.val[1]);
             }
-            max_logit = vmaxvq_f32(vmax);
+            max_logit = vmaxnmvq_f32(vmax);
         }
         for (; i < n; ++i) {
             max_logit = std::max(max_logit, cur_p->data[i].logit);
@@ -1973,7 +1980,7 @@ static void llama_sampler_min_p_apply(struct llama_sampler * smpl, llama_token_d
         i = 0;
         for (; i + 4 <= n; i += 4) {
             float32x4x3_t v = vld3q_f32(reinterpret_cast<const float *>(cur_p->data + i));
-            if (__builtin_expect(vmaxvq_f32(v.val[1]) >= min_logit, 0)) {
+            if (__builtin_expect(vmaxnmvq_f32(v.val[1]) >= min_logit, 0)) {
                 for (size_t j = 0; j < 4; ++j) {
                     if (cur_p->data[i + j].logit >= min_logit) {
                         filtered_tokens.push_back(cur_p->data[i + j]);
@@ -4656,16 +4663,16 @@ static inline void llama_logits_argmax_segment(
         float       & best_logit,
         llama_token & best_id) {
     int32_t i = beg;
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
     for (; i + 16 <= end; i += 16) {
         float32x4_t v0  = vld1q_f32(logits + i);
         float32x4_t v1  = vld1q_f32(logits + i + 4);
         float32x4_t v2  = vld1q_f32(logits + i + 8);
         float32x4_t v3  = vld1q_f32(logits + i + 12);
-        float32x4_t m01 = vmaxq_f32(v0, v1);
-        float32x4_t m23 = vmaxq_f32(v2, v3);
-        float32x4_t m   = vmaxq_f32(m01, m23);
-        if (__builtin_expect(vmaxvq_f32(m) > best_logit, 0)) {
+        float32x4_t m01 = vmaxnmq_f32(v0, v1);
+        float32x4_t m23 = vmaxnmq_f32(v2, v3);
+        float32x4_t m   = vmaxnmq_f32(m01, m23);
+        if (__builtin_expect(vmaxnmvq_f32(m) > best_logit, 0)) {
             for (int32_t j = i; j < i + 16; ++j) {
                 const float v = logits[j];
                 if (v > best_logit) {
@@ -4691,20 +4698,20 @@ static inline void llama_logits_max_segment(
         int32_t       end,
         float       & max_logit) {
     int32_t i = beg;
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
     if (i + 16 <= end) {
         float32x4_t vmax0 = vdupq_n_f32(max_logit);
         float32x4_t vmax1 = vmax0;
         float32x4_t vmax2 = vmax0;
         float32x4_t vmax3 = vmax0;
         for (; i + 16 <= end; i += 16) {
-            vmax0 = vmaxq_f32(vmax0, vld1q_f32(logits + i));
-            vmax1 = vmaxq_f32(vmax1, vld1q_f32(logits + i + 4));
-            vmax2 = vmaxq_f32(vmax2, vld1q_f32(logits + i + 8));
-            vmax3 = vmaxq_f32(vmax3, vld1q_f32(logits + i + 12));
+            vmax0 = vmaxnmq_f32(vmax0, vld1q_f32(logits + i));
+            vmax1 = vmaxnmq_f32(vmax1, vld1q_f32(logits + i + 4));
+            vmax2 = vmaxnmq_f32(vmax2, vld1q_f32(logits + i + 8));
+            vmax3 = vmaxnmq_f32(vmax3, vld1q_f32(logits + i + 12));
         }
-        float32x4_t m = vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3));
-        max_logit = std::max(max_logit, vmaxvq_f32(m));
+        float32x4_t m = vmaxnmq_f32(vmaxnmq_f32(vmax0, vmax1), vmaxnmq_f32(vmax2, vmax3));
+        max_logit = std::max(max_logit, vmaxnmvq_f32(m));
     }
 #endif
     for (; i < end; ++i) {
@@ -4740,16 +4747,16 @@ static inline void llama_logits_topk_segment(
     }
 
     float thresh = heap[0].logit;
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
     for (; i + 16 <= end; i += 16) {
         float32x4_t v0 = vld1q_f32(logits + i);
         float32x4_t v1 = vld1q_f32(logits + i + 4);
         float32x4_t v2 = vld1q_f32(logits + i + 8);
         float32x4_t v3 = vld1q_f32(logits + i + 12);
-        float32x4_t m  = vmaxq_f32(vmaxq_f32(v0, v1), vmaxq_f32(v2, v3));
+        float32x4_t m  = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
         // Because i scans strictly ascending, every i > all ids already in the heap,
         // so strict '>' is exact for tie-breaking (smaller token id wins on equal logit).
-        if (__builtin_expect(vmaxvq_f32(m) > thresh, 0)) {
+        if (__builtin_expect(vmaxnmvq_f32(m) > thresh, 0)) {
             for (int32_t j = i; j < i + 16; ++j) {
                 const float v = logits[j];
                 if (v > thresh) {
@@ -4776,14 +4783,14 @@ static inline void llama_logits_minp_collect_segment(
         float                           min_logit,
         std::vector<llama_token_data> & out) {
     int32_t i = beg;
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
     for (; i + 16 <= end; i += 16) {
         float32x4_t v0 = vld1q_f32(logits + i);
         float32x4_t v1 = vld1q_f32(logits + i + 4);
         float32x4_t v2 = vld1q_f32(logits + i + 8);
         float32x4_t v3 = vld1q_f32(logits + i + 12);
-        float32x4_t m  = vmaxq_f32(vmaxq_f32(v0, v1), vmaxq_f32(v2, v3));
-        if (__builtin_expect(vmaxvq_f32(m) >= min_logit, 0)) {
+        float32x4_t m  = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
+        if (__builtin_expect(vmaxnmvq_f32(m) >= min_logit, 0)) {
             for (int32_t j = i; j < i + 16; ++j) {
                 const float v = logits[j];
                 if (v >= min_logit) {

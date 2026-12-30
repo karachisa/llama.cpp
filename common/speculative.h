@@ -96,7 +96,7 @@ void common_speculative_draft(common_speculative * spec);
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
 // flush any deferred speculative state updates before reading ctx_dft state or starting a new target decode
-void common_speculative_flush(common_speculative * spec);
+bool common_speculative_flush(common_speculative * spec);
 
 // discard any deferred speculative state updates for seq_id (e.g. after rolling back ctx_dft to a checkpoint)
 void common_speculative_discard(common_speculative * spec, llama_seq_id seq_id);

@@ -25,10 +25,11 @@ struct ggml_metal_command_buffer {
 };
 
 struct ggml_metal_pending_get {
-    const struct ggml_tensor * tensor;
-    void * data;
-    size_t offset;
-    size_t size;
+    id<MTLBuffer> mtl_buf;
+    size_t        buf_offs;
+    const void *  src_ptr;
+    void *        dst;
+    size_t        size;
 };
 
 struct ggml_metal {
@@ -255,12 +256,23 @@ void ggml_metal_free(ggml_metal_t ctx) {
     ggml_metal_device_event_free(ctx->dev, ctx->ev_cpy);
     ggml_metal_device_event_free(ctx->dev, ctx->ev_sync);
 
+    for (size_t i = 0; i < ctx->n_pending_gets; ++i) {
+        [ctx->pending_gets[i].mtl_buf release];
+    }
+    ctx->n_pending_gets = 0;
     free(ctx->pending_gets);
 
     free(ctx);
 }
 
 static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t);
+
+static void ggml_metal_clear_pending_gets(ggml_metal_t ctx) {
+    for (size_t i = 0; i < ctx->n_pending_gets; ++i) {
+        [ctx->pending_gets[i].mtl_buf release];
+    }
+    ctx->n_pending_gets = 0;
+}
 
 static void ggml_metal_flush_pending_gets(ggml_metal_t ctx) {
     if (ctx->n_pending_gets == 0) {
@@ -276,23 +288,20 @@ static void ggml_metal_flush_pending_gets(ggml_metal_t ctx) {
         for (size_t i = 0; i < ctx->n_pending_gets; ++i) {
             const struct ggml_metal_pending_get pg = ctx->pending_gets[i];
 
-            id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:pg.data
+            id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:pg.dst
                                                               length:pg.size
                                                              options:MTLResourceStorageModeShared
                                                          deallocator:nil];
             GGML_ASSERT(buf_dst);
 
-            struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(pg.tensor);
-            if (bid_src.metal == nil) {
-                GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, pg.tensor->name);
-            }
-            bid_src.offs += pg.offset;
-
-            [encoder copyFromBuffer:bid_src.metal
-                       sourceOffset:bid_src.offs
+            [encoder copyFromBuffer:pg.mtl_buf
+                       sourceOffset:pg.buf_offs
                            toBuffer:buf_dst
                   destinationOffset:0
                                size:pg.size];
+
+            [ctx->buf_refs addObject:pg.mtl_buf];
+            [pg.mtl_buf release];
 
             [ctx->buf_refs addObject:buf_dst];
             [buf_dst release];
@@ -338,6 +347,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                     GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
                 }
                 ctx->has_error = true;
+                ggml_metal_clear_pending_gets(ctx);
                 return;
             }
         }
@@ -362,6 +372,7 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 [ctx->cmd_bufs_ext removeAllObjects];
 
                 ctx->has_error = true;
+                ggml_metal_clear_pending_gets(ctx);
                 return;
             }
 
@@ -376,10 +387,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
         if (!ctx->has_error) {
             for (size_t i = 0; i < ctx->n_pending_gets; ++i) {
                 const struct ggml_metal_pending_get pg = ctx->pending_gets[i];
-                memcpy(pg.data, (const char *) pg.tensor->data + pg.offset, pg.size);
+                memcpy(pg.dst, pg.src_ptr, pg.size);
             }
         }
-        ctx->n_pending_gets = 0;
+        ggml_metal_clear_pending_gets(ctx);
     }
 
     @autoreleasepool {
@@ -451,10 +462,16 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
     }
 
     // defer small shared-buffer reads so consecutive get_tensor_async calls either complete
-    // via memcpy in ggml_metal_synchronize() (0 extra CBs) or coalesce into 1 blit CB on flush
+    // via memcpy in ggml_metal_synchronize() (0 extra CBs) or coalesce into 1 blit CB on flush.
+    // resolve and retain the underlying MTLBuffer immediately so later graph metadata reuse
+    // cannot invalidate the descriptor.
     {
         ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
         if (buffer != NULL && ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buffer->context) && size <= 64 * 1024) {
+            struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
+            if (bid_src.metal == nil) {
+                GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
+            }
             if (ctx->n_pending_gets == ctx->cap_pending_gets) {
                 const size_t new_cap = ctx->cap_pending_gets == 0 ? 8 : ctx->cap_pending_gets * 2;
                 struct ggml_metal_pending_get * new_buf = realloc(ctx->pending_gets, new_cap * sizeof(struct ggml_metal_pending_get));
@@ -462,11 +479,14 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
                 ctx->pending_gets = new_buf;
                 ctx->cap_pending_gets = new_cap;
             }
+            id<MTLBuffer> mtl_buf = (id<MTLBuffer>) bid_src.metal;
+            [mtl_buf retain];
             ctx->pending_gets[ctx->n_pending_gets++] = (struct ggml_metal_pending_get) {
-                .tensor = tensor,
-                .data   = data,
-                .offset = offset,
-                .size   = size,
+                .mtl_buf  = mtl_buf,
+                .buf_offs = bid_src.offs + offset,
+                .src_ptr  = (const char *) tensor->data + offset,
+                .dst      = data,
+                .size     = size,
             };
             return;
         }

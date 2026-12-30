@@ -377,6 +377,7 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
+    std::vector<uint8_t>     spec_ckpt_state;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
@@ -481,6 +482,8 @@ struct server_slot {
     void prompt_clear() {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
+        common_speculative_discard(spec, id);
+
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
@@ -546,6 +549,7 @@ struct server_slot {
             spec_draft.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
+            spec_ckpt_state.clear();
         }
         generated_tokens.clear();
         generated_token_probs.clear();
@@ -988,6 +992,7 @@ struct server_slot {
     // the other slot continues from the first n_tokens tokens, no data is copied: the cells are shared
     // only for a unified KV cache, see can_share_prompt
     void copy_prefix_to(server_slot & other, int32_t n_tokens, bool exact) {
+        common_speculative_discard(spec, other.id);
         mem.seq_rm(other.id, -1, -1);
 
         other.prompt.tokens = prompt.tokens.clone();
@@ -1008,8 +1013,20 @@ struct server_slot {
     void copy_state_to(server_slot & other) const {
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
 
+        if (spec) {
+            GGML_ASSERT(common_speculative_flush(spec));
+            common_speculative_discard(spec, other.id);
+        }
+
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
+
+        if (spec) {
+            std::vector<uint8_t> spec_state;
+            if (common_speculative_get_state(spec, id, spec_state)) {
+                common_speculative_set_state(spec, other.id, spec_state);
+            }
+        }
 
         other.i_batch = i_batch;
 
@@ -4250,8 +4267,10 @@ private:
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
-                            common_speculative_flush(spec.get());
+                            GGML_ASSERT(common_speculative_flush(spec.get()));
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            slot.spec_ckpt_state.clear();
+                            common_speculative_get_state(spec.get(), slot.id, slot.spec_ckpt_state);
                         }
 
                         // only n-gram drafters read dp.prompt; avoid copying the entire prompt every round for model/MTP drafters
@@ -5099,10 +5118,12 @@ private:
 
         // the drafts were in the entries removed above, they are made again after resuming
         if (victim->can_speculate()) {
+            common_speculative_discard(spec.get(), victim->id);
             victim->spec_draft.clear();
             victim->spec_draft_q.clear();
             victim->spec_i_batch.clear();
             victim->spec_ckpt.clear();
+            victim->spec_ckpt_state.clear();
             victim->spec_is_replay = false;
         }
 
@@ -5472,6 +5493,9 @@ private:
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                             common_speculative_discard(spec.get(), slot.id);
+                            if (!slot.spec_ckpt_state.empty()) {
+                                common_speculative_set_state(spec.get(), slot.id, slot.spec_ckpt_state);
+                            }
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
