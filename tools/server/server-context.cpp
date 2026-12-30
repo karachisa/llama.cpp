@@ -471,7 +471,6 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        common_speculative_discard(spec, id);
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
@@ -2159,7 +2158,8 @@ private:
         if (common_speculative_flush(spec.get()) == 0) {
             slot.prompt_save(*prompt_cache);
         } else {
-            SLT_WRN(slot, "%s", "failed to flush deferred speculative catch-up - skipping prompt cache save\n");
+            SLT_WRN(slot, "%s", "failed to flush deferred speculative catch-up - clearing slot before prompt cache load\n");
+            slot.prompt_clear();
         }
 
         const auto lora = get_task_lora(task);
@@ -4433,11 +4433,12 @@ private:
 
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
-            bool add_ok = true; // false means the batch is full, skip remaining slots
+            bool add_ok       = true;  // false means the batch is full, skip remaining slots
+            bool flush_failed = false;
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
-                    return; // batch is full, skip remaining slots
+                if (flush_failed || !add_ok || batch.size() >= n_batch) {
+                    return; // batch is full or flush failed, skip remaining slots
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -4889,7 +4890,7 @@ private:
                         // flush any unconsumed deferred speculative catch-up before mtmd decode overwrites h_nextn_dev
                         if (!flush_speculative_or_retry()) {
                             SRV_ERR("%s", "failed to flush deferred speculative catch-up before mtmd decode\n");
-                            abort_all_slots("failed to flush deferred speculative catch-up");
+                            flush_failed = true;
                             return;
                         }
 
@@ -5071,6 +5072,11 @@ private:
                     slot_batched = &slot;
                 }
             });
+
+            if (flush_failed) {
+                batch.clear();
+                throw std::runtime_error("failed to flush deferred speculative catch-up before mtmd decode");
+            }
         }
     }
 
