@@ -141,7 +141,7 @@ struct ring_buffer {
 // writes result in res, does not mutate cur
 static void llama_token_data_array_partial_sort(const llama_token_data_array & cur, int npartial, std::vector<llama_token_data> & res) {
     static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
-        return a.logit > b.logit;
+        return !std::isnan(a.logit) && (std::isnan(b.logit) || a.logit > b.logit);
     };
 
     if (cur.size == 0 || npartial <= 0) {
@@ -230,6 +230,19 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
     std::partial_sort(ptr, ptr + npartial - ndone, ptr + histo[ib], comp);
 }
 
+// Strict total order for top-k heaps/sorts: non-NaN always ranks above NaN; ties break by smaller token id.
+static inline bool llama_token_data_better(const llama_token_data & a, const llama_token_data & b) {
+    const bool a_nan = std::isnan(a.logit);
+    const bool b_nan = std::isnan(b.logit);
+    if (a_nan != b_nan) {
+        return b_nan;
+    }
+    if (a_nan) {
+        return a.id < b.id;
+    }
+    return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+}
+
 static inline void llama_top_k_heap_sift_down(llama_token_data * heap, int k, llama_token_data val) {
     int pos = 0;
     while (true) {
@@ -239,12 +252,10 @@ static inline void llama_top_k_heap_sift_down(llama_token_data * heap, int k, ll
         }
         int right    = left + 1;
         int smallest = left;
-        if (right < k && (heap[right].logit < heap[left].logit ||
-                (heap[right].logit == heap[left].logit && heap[right].id > heap[left].id))) {
+        if (right < k && llama_token_data_better(heap[left], heap[right])) {
             smallest = right;
         }
-        if (val.logit < heap[smallest].logit ||
-                (val.logit == heap[smallest].logit && val.id > heap[smallest].id)) {
+        if (llama_token_data_better(heap[smallest], val)) {
             break;
         }
         heap[pos] = heap[smallest];
@@ -256,7 +267,7 @@ static inline void llama_top_k_heap_sift_down(llama_token_data * heap, int k, ll
 // reduces the size of cur_p to npartial, keeping only the top npartial elements
 static void llama_token_data_array_partial_sort_inplace(llama_token_data_array * cur_p, int npartial) {
     static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
-        return a.logit > b.logit;
+        return !std::isnan(a.logit) && (std::isnan(b.logit) || a.logit > b.logit);
     };
 
     if (npartial <= 0 || cur_p->size == 0) {
@@ -268,32 +279,39 @@ static void llama_token_data_array_partial_sort_inplace(llama_token_data_array *
     if (npartial == 1) {
         size_t best_i = 0;
         float  best_l = cur_p->data[0].logit;
+        bool   best_is_nan = std::isnan(best_l);
 #if defined(__ARM_NEON) && defined(__aarch64__)
         static_assert(sizeof(llama_token_data) == 12 && offsetof(llama_token_data, logit) == 4, "unexpected llama_token_data layout");
         size_t i = 1;
         const size_t n = cur_p->size;
         for (; i + 4 <= n; i += 4) {
             float32x4x3_t v = vld3q_f32(reinterpret_cast<const float *>(cur_p->data + i));
-            if (__builtin_expect(vmaxnmvq_f32(v.val[1]) > best_l, 0)) {
+            if (__builtin_expect(best_is_nan || vmaxnmvq_f32(v.val[1]) > best_l, 0)) {
                 for (size_t j = 0; j < 4; ++j) {
-                    if (cur_p->data[i + j].logit > best_l) {
-                        best_l = cur_p->data[i + j].logit;
-                        best_i = i + j;
+                    const float l = cur_p->data[i + j].logit;
+                    if (!std::isnan(l) && (best_is_nan || l > best_l)) {
+                        best_l      = l;
+                        best_i      = i + j;
+                        best_is_nan = false;
                     }
                 }
             }
         }
         for (; i < n; ++i) {
-            if (cur_p->data[i].logit > best_l) {
-                best_l = cur_p->data[i].logit;
-                best_i = i;
+            const float l = cur_p->data[i].logit;
+            if (!std::isnan(l) && (best_is_nan || l > best_l)) {
+                best_l      = l;
+                best_i      = i;
+                best_is_nan = false;
             }
         }
 #else
         for (size_t i = 1; i < cur_p->size; ++i) {
-            if (cur_p->data[i].logit > best_l) {
-                best_l = cur_p->data[i].logit;
-                best_i = i;
+            const float l = cur_p->data[i].logit;
+            if (!std::isnan(l) && (best_is_nan || l > best_l)) {
+                best_l      = l;
+                best_i      = i;
+                best_is_nan = false;
             }
         }
 #endif
@@ -308,37 +326,37 @@ static void llama_token_data_array_partial_sort_inplace(llama_token_data_array *
         if (cur_p->size > 512 && (size_t) npartial < cur_p->size) {
             static_assert(sizeof(llama_token_data) == 12 && offsetof(llama_token_data, logit) == 4, "unexpected llama_token_data layout");
             llama_token_data heap[128];
-            const auto min_heap_cmp = [](const llama_token_data & a, const llama_token_data & b) {
-                return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
-            };
             std::memcpy(heap, cur_p->data, (size_t) npartial * sizeof(llama_token_data));
-            std::make_heap(heap, heap + npartial, min_heap_cmp);
+            std::make_heap(heap, heap + npartial, llama_token_data_better);
 
-            float thresh = heap[0].logit;
+            float thresh        = heap[0].logit;
+            bool  thresh_is_nan = std::isnan(thresh);
             size_t i = (size_t) npartial;
             const size_t n = cur_p->size;
 
             for (; i + 4 <= n; i += 4) {
                 float32x4x3_t v = vld3q_f32(reinterpret_cast<const float *>(cur_p->data + i));
-                if (__builtin_expect(vmaxnmvq_f32(v.val[1]) >= thresh, 0)) {
+                if (__builtin_expect(thresh_is_nan || vmaxnmvq_f32(v.val[1]) >= thresh, 0)) {
                     for (size_t j = 0; j < 4; ++j) {
                         const auto & elem = cur_p->data[i + j];
-                        if (elem.logit > thresh || (elem.logit == thresh && elem.id < heap[0].id)) {
+                        if (llama_token_data_better(elem, heap[0])) {
                             llama_top_k_heap_sift_down(heap, npartial, elem);
-                            thresh = heap[0].logit;
+                            thresh        = heap[0].logit;
+                            thresh_is_nan = std::isnan(thresh);
                         }
                     }
                 }
             }
             for (; i < n; ++i) {
                 const auto & elem = cur_p->data[i];
-                if (elem.logit > thresh || (elem.logit == thresh && elem.id < heap[0].id)) {
+                if (llama_token_data_better(elem, heap[0])) {
                     llama_top_k_heap_sift_down(heap, npartial, elem);
-                    thresh = heap[0].logit;
+                    thresh        = heap[0].logit;
+                    thresh_is_nan = std::isnan(thresh);
                 }
             }
 
-            std::sort(heap, heap + npartial, min_heap_cmp);
+            std::sort(heap, heap + npartial, llama_token_data_better);
             std::memcpy(cur_p->data, heap, (size_t) npartial * sizeof(llama_token_data));
             cur_p->size   = npartial;
             cur_p->sorted = true;
@@ -4663,6 +4681,7 @@ static inline void llama_logits_argmax_segment(
         float       & best_logit,
         llama_token & best_id) {
     int32_t i = beg;
+    bool best_is_nan = std::isnan(best_logit);
 #if defined(__ARM_NEON) && defined(__aarch64__)
     for (; i + 16 <= end; i += 16) {
         float32x4_t v0  = vld1q_f32(logits + i);
@@ -4672,12 +4691,13 @@ static inline void llama_logits_argmax_segment(
         float32x4_t m01 = vmaxnmq_f32(v0, v1);
         float32x4_t m23 = vmaxnmq_f32(v2, v3);
         float32x4_t m   = vmaxnmq_f32(m01, m23);
-        if (__builtin_expect(vmaxnmvq_f32(m) > best_logit, 0)) {
+        if (__builtin_expect(best_is_nan || vmaxnmvq_f32(m) > best_logit, 0)) {
             for (int32_t j = i; j < i + 16; ++j) {
                 const float v = logits[j];
-                if (v > best_logit) {
-                    best_logit = v;
-                    best_id    = j;
+                if (!std::isnan(v) && (best_is_nan || v > best_logit)) {
+                    best_logit  = v;
+                    best_id     = j;
+                    best_is_nan = false;
                 }
             }
         }
@@ -4685,9 +4705,10 @@ static inline void llama_logits_argmax_segment(
 #endif
     for (; i < end; ++i) {
         const float v = logits[i];
-        if (v > best_logit) {
-            best_logit = v;
-            best_id    = i;
+        if (!std::isnan(v) && (best_is_nan || v > best_logit)) {
+            best_logit  = v;
+            best_id     = i;
+            best_is_nan = false;
         }
     }
 }
@@ -4729,10 +4750,6 @@ static inline void llama_logits_topk_segment(
         int32_t            k,
         int32_t          & filled,
         bool             & heap_built) {
-    static const auto min_heap_cmp = [](const llama_token_data & a, const llama_token_data & b) {
-        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
-    };
-
     int32_t i = beg;
     while (filled < k && i < end) {
         heap[filled++] = { i, logits[i], 0.0f };
@@ -4742,11 +4759,12 @@ static inline void llama_logits_topk_segment(
         return;
     }
     if (!heap_built) {
-        std::make_heap(heap, heap + k, min_heap_cmp);
+        std::make_heap(heap, heap + k, llama_token_data_better);
         heap_built = true;
     }
 
-    float thresh = heap[0].logit;
+    float thresh        = heap[0].logit;
+    bool  thresh_is_nan = std::isnan(thresh);
 #if defined(__ARM_NEON) && defined(__aarch64__)
     for (; i + 16 <= end; i += 16) {
         float32x4_t v0 = vld1q_f32(logits + i);
@@ -4756,12 +4774,13 @@ static inline void llama_logits_topk_segment(
         float32x4_t m  = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
         // Because i scans strictly ascending, every i > all ids already in the heap,
         // so strict '>' is exact for tie-breaking (smaller token id wins on equal logit).
-        if (__builtin_expect(vmaxnmvq_f32(m) > thresh, 0)) {
+        if (__builtin_expect(thresh_is_nan || vmaxnmvq_f32(m) > thresh, 0)) {
             for (int32_t j = i; j < i + 16; ++j) {
                 const float v = logits[j];
-                if (v > thresh) {
+                if (!std::isnan(v) && (thresh_is_nan || v > thresh)) {
                     llama_top_k_heap_sift_down(heap, k, { j, v, 0.0f });
-                    thresh = heap[0].logit;
+                    thresh        = heap[0].logit;
+                    thresh_is_nan = std::isnan(thresh);
                 }
             }
         }
@@ -4769,9 +4788,10 @@ static inline void llama_logits_topk_segment(
 #endif
     for (; i < end; ++i) {
         const float v = logits[i];
-        if (v > thresh) {
+        if (!std::isnan(v) && (thresh_is_nan || v > thresh)) {
             llama_top_k_heap_sift_down(heap, k, { i, v, 0.0f });
-            thresh = heap[0].logit;
+            thresh        = heap[0].logit;
+            thresh_is_nan = std::isnan(thresh);
         }
     }
 }
@@ -5053,7 +5073,7 @@ bool llama_sampler_apply_logits_fast(
                 llama_logits_argmax_segment(logits, seg_beg, tok, best_logit, best_id);
             }
             const float v = ov[m].logit;
-            if (v > best_logit || (v == best_logit && tok < best_id)) {
+            if (!std::isnan(v) && (std::isnan(best_logit) || v > best_logit || (v == best_logit && tok < best_id))) {
                 best_logit = v;
                 best_id    = tok;
             }
@@ -5081,7 +5101,7 @@ bool llama_sampler_apply_logits_fast(
                     llama_logits_argmax_segment(logits, seg_beg, tok, best_logit, best_id);
                 }
                 const float v = ov[m].logit;
-                if (v > best_logit || (v == best_logit && tok < best_id)) {
+                if (!std::isnan(v) && (std::isnan(best_logit) || v > best_logit || (v == best_logit && tok < best_id))) {
                     best_logit = v;
                     best_id    = tok;
                 }
@@ -5098,10 +5118,6 @@ bool llama_sampler_apply_logits_fast(
             return true;
         }
 
-        static const auto min_heap_cmp = [](const llama_token_data & a, const llama_token_data & b) {
-            return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
-        };
-
         llama_token_data heap[128];
         int32_t filled     = 0;
         bool    heap_built = false;
@@ -5116,10 +5132,10 @@ bool llama_sampler_apply_logits_fast(
             if (filled < top_k_val) {
                 heap[filled++] = cand;
                 if (filled == top_k_val) {
-                    std::make_heap(heap, heap + top_k_val, min_heap_cmp);
+                    std::make_heap(heap, heap + top_k_val, llama_token_data_better);
                     heap_built = true;
                 }
-            } else if (cand.logit > heap[0].logit || (cand.logit == heap[0].logit && cand.id < heap[0].id)) {
+            } else if (llama_token_data_better(cand, heap[0])) {
                 llama_top_k_heap_sift_down(heap, top_k_val, cand);
             }
             seg_beg = tok + 1;
@@ -5128,7 +5144,7 @@ bool llama_sampler_apply_logits_fast(
             llama_logits_topk_segment(logits, seg_beg, n_vocab, heap, top_k_val, filled, heap_built);
         }
 
-        std::sort(heap, heap + top_k_val, min_heap_cmp);
+        std::sort(heap, heap + top_k_val, llama_token_data_better);
         out.resize((size_t) top_k_val);
         std::memcpy(out.data(), heap, (size_t) top_k_val * sizeof(llama_token_data));
         *cur_p = { out.data(), (size_t) top_k_val, -1, true };

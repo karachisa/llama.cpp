@@ -2278,6 +2278,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (rc != 0) {
             SPC_ERR("flush deferred MTP catch-up failed rc=%d\n", (int) rc);
+            if (rc != 1) {
+                // abort (rc == 2) or fatal error (rc < 0) may have committed earlier ubatches;
+                // discard deferred state so later callers never blindly double-submit
+                discard(-1);
+            }
             return false;
         }
 
@@ -2635,9 +2640,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 if (i == 0 && fused_batch) {
-                    // fused catch-up + Draft 1 failed (e.g. tight KV pool); preserve accepted history via standalone flush
                     batch.clear();
-                    flush();
+                    if (ret == 1) {
+                        // KV pool too tight for fused catch-up + Draft 1; safely retry catch-up only
+                        flush();
+                    } else {
+                        // abort (ret == 2) or fatal error (ret < 0) may have committed earlier ubatches;
+                        // do not re-submit catch-up blindly
+                        discard(-1);
+                    }
                 }
                 break;
             }
