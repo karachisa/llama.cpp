@@ -2109,7 +2109,7 @@ static int64_t ggml_metal_op_top_k_rows_n_words(const ggml_tensor * op) {
     if (n_pick <= 0) {
         return 0;
     }
-    const int64_t ppw = op->type == GGML_TYPE_I32 ? 32 : (n_group <= 8 ? 4 : (n_group <= 16 ? 2 : 1));
+    const int64_t ppw = op->type == GGML_TYPE_I32 ? 32 : (n_group <= 4 ? 8 : (n_group <= 8 ? 4 : (n_group <= 16 ? 2 : 1)));
     return (n_pick + ppw - 1) / ppw;
 }
 

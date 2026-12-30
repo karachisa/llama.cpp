@@ -2096,7 +2096,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     const int32_t n_kv   = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
                     const int64_t n_pick = op->src[2] ? op->src[2]->ne[1] : op->src[1] ? op->src[1]->ne[0] : n_kv;
                     if (n_pick > 0) {
-                        const int64_t ppw     = op->type == GGML_TYPE_I32 ? 32 : (n_group <= 8 ? 4 : (n_group <= 16 ? 2 : 1));
+                        const int64_t ppw     = op->type == GGML_TYPE_I32 ? 32 : (n_group <= 4 ? 8 : (n_group <= 8 ? 4 : (n_group <= 16 ? 2 : 1)));
                         const int64_t n_words = (n_pick + ppw - 1) / ppw;
                         const size_t  bytes   = (size_t) n_words * sizeof(uint32_t);
                         if (bytes <= OP_TOP_K_ROWS_SMEM_MAX_BYTES) {

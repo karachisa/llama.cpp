@@ -1373,6 +1373,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 64, 1, 232, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
+        // QSA prefill: 4 tokens per list across smem upper bound (49152) and global scratch fallback (up to 512K ctx)
+        test_cases.emplace_back(new test_top_k_rows(type, 196608, 4, 49152,  64, 3, true, 12, 1, 0, false, 4));
+        test_cases.emplace_back(new test_top_k_rows(type, 196612, 4, 49153,  64, 3, true, 10, 2, 5, false, 4));
+        test_cases.emplace_back(new test_top_k_rows(type, 196864, 4, 49216,  64, 3, true, 16, 2, 0, false, 4));
+        test_cases.emplace_back(new test_top_k_rows(type, 524544, 4, 131136, 64, 3, true, 12, 1, 0, false, 4));
     }
 
 #if 0

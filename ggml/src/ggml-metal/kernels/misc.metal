@@ -1457,6 +1457,10 @@ static inline void top_k_rows_grouped_i32_impl(
     }
 }
 
+static inline int top_k_rows_mask_shift_bits(int n_group) {
+    return (n_group <= 4) ? 2 : ((n_group <= 8) ? 3 : ((n_group <= 16) ? 4 : 5));
+}
+
 template <typename T, bool USE_SMEM, typename RowsPtr>
 static inline void top_k_rows_grouped_mask_impl(
         constant ggml_metal_kargs_top_k_rows & args,
@@ -1472,8 +1476,8 @@ static inline void top_k_rows_grouped_mask_impl(
     constexpr int BLOCK_SIZE = 256;
     constexpr int N_SG       = BLOCK_SIZE / N_SIMDWIDTH;
 
-    // Pack per-query visibility masks: 4 picks x 8b (n_group<=8), 2 x 16b (<=16), 1 x 32b (<=32)
-    const int shift_bits = (args.n_group <= 8) ? 3 : ((args.n_group <= 16) ? 4 : 5);
+    // Pack per-query visibility masks: 8 picks x 4b (n_group<=4), 4 x 8b (<=8), 2 x 16b (<=16), 1 x 32b (<=32)
+    const int shift_bits = top_k_rows_mask_shift_bits(args.n_group);
     const int ppw        = 32 >> shift_bits;
     const int ppw_shift  = 5 - shift_bits;
     const int ppw_mask   = ppw - 1;
@@ -1597,7 +1601,7 @@ kernel void kernel_top_k_rows_grouped(
 
     threadgroup uint sh_sg_count[2][8];
 
-    const int shift_bits = (args.n_group <= 8) ? 3 : ((args.n_group <= 16) ? 4 : 5);
+    const int shift_bits = top_k_rows_mask_shift_bits(args.n_group);
     const int ppw_shift  = 5 - shift_bits;
     const int n_words_mask = (args.n_pick + (32 >> shift_bits) - 1) >> ppw_shift;
 
