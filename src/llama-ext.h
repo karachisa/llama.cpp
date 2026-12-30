@@ -250,3 +250,14 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// Fast path for applying a sampler chain directly to raw logits[0..n_vocab-1] without
+// materializing all n_vocab llama_token_data structs when a leading greedy / top-k / min-p
+// path applies. Populates `out` and `*cur_p` identically to llama_sampler_apply().
+// Returns false if the chain requires the full materialized array fallback.
+LLAMA_API bool llama_sampler_apply_logits_fast(
+        struct llama_sampler          * smpl,
+        const float                   * logits,
+        int32_t                         n_vocab,
+        std::vector<llama_token_data> & out,
+        llama_token_data_array        * cur_p);

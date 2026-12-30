@@ -28,6 +28,10 @@ struct llama_sampler_chain {
     // pre-allocated buffer for llama_sampler_sample to avoid repeated allocations
     std::vector<llama_token_data> cur;
 
+    // scratch buffers for llama_sampler_apply_logits_fast sparse leading mutators
+    std::vector<llama_token>      fast_override_ids;
+    std::vector<llama_token_data> fast_overrides;
+
     // timing
 
     mutable int64_t t_sample_us;

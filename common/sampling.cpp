@@ -4,6 +4,7 @@
 #include "fit.h"
 #include "log.h"
 #include "reasoning-budget.h"
+#include "../src/llama-ext.h"
 
 #include "ggml.h"
 
@@ -121,6 +122,10 @@ struct common_sampler {
     std::vector<llama_token_data> cur;
 
     llama_token_data_array cur_p;
+
+    // scratch buffers reused across rejection sampling steps
+    std::vector<llama_token_data> rej_residual;
+    std::vector<llama_token_data> rej_cand;
 
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
@@ -440,15 +445,17 @@ struct common_sampler * common_sampler_init(
     }
 
     auto * result = new common_sampler {
-        /* .params  = */ params,
-        /* .grmr    = */ grmr,
-        /* .rbudget = */ rbudget,
-        /* .chain   = */ chain,
-        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .cur     = */ {},
-        /* .cur_p   = */ {},
+        /* .params       = */ params,
+        /* .grmr         = */ grmr,
+        /* .rbudget      = */ rbudget,
+        /* .chain        = */ chain,
+        /* .prev         = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .cur          = */ {},
+        /* .cur_p        = */ {},
+        /* .rej_residual = */ {},
+        /* .rej_cand     = */ {},
         // mix it, the chain and the draft are seeded from this one too
-        /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .rng          = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
     return result;
@@ -524,16 +531,20 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
-        /* .params  = */ gsmpl->params,
-        /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
-        /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
-        /* .chain   = */ llama_sampler_clone(gsmpl->chain),
-        /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
-        /* .rng     = */ gsmpl->rng,
+    auto * res = new common_sampler {
+        /* .params       = */ gsmpl->params,
+        /* .grmr         = */ llama_sampler_clone(gsmpl->grmr),
+        /* .rbudget      = */ llama_sampler_clone(gsmpl->rbudget),
+        /* .chain        = */ llama_sampler_clone(gsmpl->chain),
+        /* .prev         = */ gsmpl->prev,
+        /* .cur          = */ gsmpl->cur,
+        /* .cur_p        = */ gsmpl->cur_p,
+        /* .rej_residual = */ {},
+        /* .rej_cand     = */ {},
+        /* .rng          = */ gsmpl->rng,
     };
+    res->cur_p.data = gsmpl->cur_p.data ? res->cur.data() : nullptr;
+    return res;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -611,51 +622,62 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
-llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
-    llama_synchronize(ctx);
-
+static llama_token common_sampler_sample_nosync(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
 
     llama_token id = LLAMA_TOKEN_NULL;
 
-    auto & grmr  = gsmpl->grmr;
+    auto & grmr    = gsmpl->grmr;
     auto & rbudget = gsmpl->rbudget;
-    auto & chain = gsmpl->chain;
-    auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+    auto & chain   = gsmpl->chain;
+    auto & cur_p   = gsmpl->cur_p; // initialized by set_logits or fast path
 
-    gsmpl->set_logits(ctx, idx);
+    const bool apply_grammar_first = grammar_first && grammar_should_apply(gsmpl);
 
-    // Check if a backend sampler has already sampled a token in which case we
-    // return that token id directly.
-    {
-        id = llama_get_sampled_token_ith(ctx, idx);
+    // Check if a backend sampler has already sampled a token, or if we can run the
+    // direct-from-raw-logits NEON fast path without materializing n_vocab structs.
+    id = llama_get_sampled_token_ith(ctx, idx);
+    if (id != LLAMA_TOKEN_NULL) {
+        gsmpl->set_logits(ctx, idx);
 
-        if (id != LLAMA_TOKEN_NULL) {
-            LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+        LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
 
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
+        GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+        GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
 
-            for (size_t i = 0; i < cur_p.size; ++i) {
-                if (cur_p.data[i].id == id) {
-                    cur_p.selected = i;
-                    break;
-                }
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            if (cur_p.data[i].id == id) {
+                cur_p.selected = i;
+                break;
             }
-
-            return id;
         }
+
+        return id;
     }
 
-    // apply reasoning budget first
-    llama_sampler_apply(rbudget, &cur_p);
-
-    if (grammar_first && grammar_should_apply(gsmpl)) {
-        llama_sampler_apply(grmr, &cur_p);
+    bool used_fast_path = false;
+    if (!rbudget && !apply_grammar_first &&
+            llama_get_sampled_probs_ith(ctx, idx) == nullptr &&
+            llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        used_fast_path = llama_sampler_apply_logits_fast(chain, logits, n_vocab, gsmpl->cur, &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    if (!used_fast_path) {
+        gsmpl->set_logits(ctx, idx);
+
+        // apply reasoning budget first
+        llama_sampler_apply(rbudget, &cur_p);
+
+        if (apply_grammar_first) {
+            llama_sampler_apply(grmr, &cur_p);
+        }
+
+        llama_sampler_apply(chain, &cur_p);
+    }
 
     id = cur_p.data[cur_p.selected].id;
 
@@ -695,8 +717,16 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
+llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+    llama_synchronize(ctx);
+
+    return common_sampler_sample_nosync(gsmpl, ctx, idx, grammar_first);
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+
+    llama_synchronize(ctx);
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
@@ -705,7 +735,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = common_sampler_sample_nosync(gsmpl, ctx, idxs[i], grammar_first);
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -719,7 +749,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     if (i == draft.size()) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = common_sampler_sample_nosync(gsmpl, ctx, idxs[i], grammar_first);
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -745,20 +775,21 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
 
+    llama_synchronize(ctx);
+
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
     // draws come from the sampler's own stream, so they stay independent of what was drafted
     std::uniform_real_distribution<float> uni(0.0f, 1.0f);
 
-    std::vector<llama_token_data> residual;
-
-    std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
+    auto & residual = gsmpl->rej_residual;
+    auto & cand     = gsmpl->rej_cand; // candidate array masked by the grammar, if there is one
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
         // leaves the target distribution in the candidate array
-        const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id_tgt = common_sampler_sample_nosync(gsmpl, ctx, idxs[i], grammar_first);
 
         const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
         const auto & q     = draft_q[i];
@@ -809,11 +840,29 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         // rejected: tokens outside q's support keep all of p
         residual.clear();
         float sum = 0.0f;
-        for (size_t k = 0; k < cur_p->size; ++k) {
-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
-            if (r > 0.0f) {
-                residual.push_back({ cur_p->data[k].id, 0.0f, r });
-                sum += r;
+        if (q.size() > 32 && cur_p->size > 32) {
+            // Avoid O(|cur_p| * |q|) scan when both supports are large
+            std::unordered_map<llama_token, float> q_map;
+            q_map.reserve(q.size());
+            for (const auto & e : q) {
+                q_map[e.id] = e.p;
+            }
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                const auto it = q_map.find(cur_p->data[k].id);
+                const float qk = it != q_map.end() ? it->second : 0.0f;
+                const float r = p_of(k) - qk;
+                if (r > 0.0f) {
+                    residual.push_back({ cur_p->data[k].id, 0.0f, r });
+                    sum += r;
+                }
+            }
+        } else {
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+                if (r > 0.0f) {
+                    residual.push_back({ cur_p->data[k].id, 0.0f, r });
+                    sum += r;
+                }
             }
         }
 
@@ -837,7 +886,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     }
 
     if (i == draft.size()) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = common_sampler_sample_nosync(gsmpl, ctx, idxs[i], grammar_first);
 
         common_sampler_accept(gsmpl, id, true);
 

@@ -37,10 +37,13 @@ private:
         std::condition_variable cv;        // the worker sleeps on this until a yield starts
         std::exception_ptr      exception; // exception thrown while processing tasks, if any
         bool stop     = false;
-        bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
+        bool busy     = false; // true while the worker has been woken during a yield
         bool yielding = false; // work() is still running on the start_loop() thread
     };
     worker_t worker;
+
+    // returns true if queue_tasks holds any task that can run while yielding (caller holds mutex_tasks)
+    bool has_yieldable_task() const;
 
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
