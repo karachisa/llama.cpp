@@ -24,6 +24,13 @@ struct ggml_metal_command_buffer {
     id<MTLCommandBuffer> obj;
 };
 
+struct ggml_metal_pending_get {
+    const struct ggml_tensor * tensor;
+    void * data;
+    size_t offset;
+    size_t size;
+};
+
 struct ggml_metal {
     char name[128];
 
@@ -74,6 +81,10 @@ struct ggml_metal {
 
     // the last command buffer queued into the Metal queue with operations relevant to the current Metal backend
     id<MTLCommandBuffer> cmd_buf_last;
+
+    struct ggml_metal_pending_get * pending_gets;
+    size_t n_pending_gets;
+    size_t cap_pending_gets;
 
     // abort ggml_metal_graph_compute if callback returns true
     ggml_abort_callback abort_callback;
@@ -244,7 +255,59 @@ void ggml_metal_free(ggml_metal_t ctx) {
     ggml_metal_device_event_free(ctx->dev, ctx->ev_cpy);
     ggml_metal_device_event_free(ctx->dev, ctx->ev_sync);
 
+    free(ctx->pending_gets);
+
     free(ctx);
+}
+
+static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t);
+
+static void ggml_metal_flush_pending_gets(ggml_metal_t ctx) {
+    if (ctx->n_pending_gets == 0) {
+        return;
+    }
+
+    @autoreleasepool {
+        id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+
+        for (size_t i = 0; i < ctx->n_pending_gets; ++i) {
+            const struct ggml_metal_pending_get pg = ctx->pending_gets[i];
+
+            id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:pg.data
+                                                              length:pg.size
+                                                             options:MTLResourceStorageModeShared
+                                                         deallocator:nil];
+            GGML_ASSERT(buf_dst);
+
+            struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(pg.tensor);
+            if (bid_src.metal == nil) {
+                GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, pg.tensor->name);
+            }
+            bid_src.offs += pg.offset;
+
+            [encoder copyFromBuffer:bid_src.metal
+                       sourceOffset:bid_src.offs
+                           toBuffer:buf_dst
+                  destinationOffset:0
+                               size:pg.size];
+
+            [ctx->buf_refs addObject:buf_dst];
+            [buf_dst release];
+        }
+
+        [encoder endEncoding];
+        [cmd_buf commit];
+
+        [ctx->cmd_bufs_ext addObject:cmd_buf];
+        ctx->cmd_buf_last = cmd_buf;
+
+        [cmd_buf retain];
+    }
+
+    ctx->n_pending_gets = 0;
 }
 
 const char * ggml_metal_get_name(ggml_metal_t ctx) {
@@ -308,6 +371,17 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
         [ctx->cmd_bufs_ext removeAllObjects];
     }
 
+    // copy any deferred small shared-memory reads directly now that the GPU is idle
+    if (ctx->n_pending_gets > 0) {
+        if (!ctx->has_error) {
+            for (size_t i = 0; i < ctx->n_pending_gets; ++i) {
+                const struct ggml_metal_pending_get pg = ctx->pending_gets[i];
+                memcpy(pg.data, (const char *) pg.tensor->data + pg.offset, pg.size);
+            }
+        }
+        ctx->n_pending_gets = 0;
+    }
+
     @autoreleasepool {
         [ctx->buf_refs removeAllObjects];
     }
@@ -324,6 +398,8 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
 }
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_metal_flush_pending_gets(ctx);
+
     @autoreleasepool {
         // wrap the source data into a Metal buffer
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
@@ -370,6 +446,34 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 }
 
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (size == 0) {
+        return;
+    }
+
+    // defer small shared-buffer reads so consecutive get_tensor_async calls either complete
+    // via memcpy in ggml_metal_synchronize() (0 extra CBs) or coalesce into 1 blit CB on flush
+    {
+        ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+        if (buffer != NULL && ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buffer->context) && size <= 64 * 1024) {
+            if (ctx->n_pending_gets == ctx->cap_pending_gets) {
+                const size_t new_cap = ctx->cap_pending_gets == 0 ? 8 : ctx->cap_pending_gets * 2;
+                struct ggml_metal_pending_get * new_buf = realloc(ctx->pending_gets, new_cap * sizeof(struct ggml_metal_pending_get));
+                GGML_ASSERT(new_buf != NULL);
+                ctx->pending_gets = new_buf;
+                ctx->cap_pending_gets = new_cap;
+            }
+            ctx->pending_gets[ctx->n_pending_gets++] = (struct ggml_metal_pending_get) {
+                .tensor = tensor,
+                .data   = data,
+                .offset = offset,
+                .size   = size,
+            };
+            return;
+        }
+    }
+
+    ggml_metal_flush_pending_gets(ctx);
+
     @autoreleasepool {
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
@@ -416,6 +520,9 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
 }
 
 bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    ggml_metal_flush_pending_gets(ctx_src);
+    ggml_metal_flush_pending_gets(ctx_dst);
+
     @autoreleasepool {
         struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
         struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
@@ -480,6 +587,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     if (gf->n_nodes == 0) {
         return GGML_STATUS_SUCCESS;
     }
+
+    ggml_metal_flush_pending_gets(ctx);
 
     // number of nodes encoded by the main thread (empirically determined)
     const int n_main = MAX(64, 0.1*gf->n_nodes);
@@ -737,6 +846,8 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
 }
 
 void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+    ggml_metal_flush_pending_gets(ctx);
+
     @autoreleasepool {
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
@@ -753,6 +864,8 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
 }
 
 void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
+    ggml_metal_flush_pending_gets(ctx);
+
     @autoreleasepool {
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];

@@ -1252,6 +1252,7 @@ private:
 
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
+                common_speculative_flush(spec.get());
                 slot.prompt_save(*prompt_cache);
             }
         }
@@ -2109,6 +2110,7 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
+                common_speculative_flush(spec.get());
                 if (slot.prompt_save(*prompt_cache)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
@@ -2128,6 +2130,7 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
+        common_speculative_flush(spec.get());
         slot.prompt_save(*prompt_cache);
 
         const auto lora = get_task_lora(task);
@@ -2999,6 +3002,9 @@ private:
         GGML_ASSERT(child_slots.size() == parent_task.child_tasks.size());
         for (auto * slot : child_slots) {
             // keep the state that the child task is about to overwrite
+            if (prompt_cache) {
+                common_speculative_flush(spec.get());
+            }
             if (prompt_cache && slot->prompt_save(*prompt_cache)) {
                 prompt_cache->update();
             }
@@ -3088,6 +3094,7 @@ private:
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        common_speculative_flush(spec.get());
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -3587,6 +3594,7 @@ private:
                     }
 
                     size_t nwrite_dft = 0;
+                    common_speculative_flush(spec.get());
                     if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
                         send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
                         break;
@@ -4242,6 +4250,7 @@ private:
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
+                            common_speculative_flush(spec.get());
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
@@ -5133,6 +5142,11 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // flush any unconsumed deferred speculative catch-up before ctx_tgt overwrites h_nextn_dev
+        if (spec) {
+            common_speculative_flush(spec.get());
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5441,6 +5455,7 @@ private:
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                            common_speculative_discard(spec.get(), slot.id);
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
