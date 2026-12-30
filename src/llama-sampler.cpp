@@ -1236,33 +1236,40 @@ static void llama_sampler_greedy_apply(struct llama_sampler * /*smpl*/, llama_to
         cur_p->selected = -1;
         return;
     }
-    size_t best_i = 0;
-    float  best_l = cur_p->data[0].logit;
+    size_t best_i      = 0;
+    float  best_l      = cur_p->data[0].logit;
+    bool   best_is_nan = std::isnan(best_l);
 #if defined(__ARM_NEON) && defined(__aarch64__)
     size_t i = 1;
     const size_t n = cur_p->size;
     for (; i + 4 <= n; i += 4) {
         float32x4x3_t v = vld3q_f32(reinterpret_cast<const float *>(cur_p->data + i));
-        if (__builtin_expect(vmaxnmvq_f32(v.val[1]) > best_l, 0)) {
+        if (__builtin_expect(best_is_nan || vmaxnmvq_f32(v.val[1]) > best_l, 0)) {
             for (size_t j = 0; j < 4; ++j) {
-                if (cur_p->data[i + j].logit > best_l) {
-                    best_l = cur_p->data[i + j].logit;
-                    best_i = i + j;
+                const float l = cur_p->data[i + j].logit;
+                if (!std::isnan(l) && (best_is_nan || l > best_l)) {
+                    best_l      = l;
+                    best_i      = i + j;
+                    best_is_nan = false;
                 }
             }
         }
     }
     for (; i < n; ++i) {
-        if (cur_p->data[i].logit > best_l) {
-            best_l = cur_p->data[i].logit;
-            best_i = i;
+        const float l = cur_p->data[i].logit;
+        if (!std::isnan(l) && (best_is_nan || l > best_l)) {
+            best_l      = l;
+            best_i      = i;
+            best_is_nan = false;
         }
     }
 #else
     for (size_t i = 1; i < cur_p->size; ++i) {
-        if (cur_p->data[i].logit > best_l) {
-            best_l = cur_p->data[i].logit;
-            best_i = i;
+        const float l = cur_p->data[i].logit;
+        if (!std::isnan(l) && (best_is_nan || l > best_l)) {
+            best_l      = l;
+            best_i      = i;
+            best_is_nan = false;
         }
     }
 #endif

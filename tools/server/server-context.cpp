@@ -471,6 +471,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+        common_speculative_discard(spec, id);
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
@@ -1014,7 +1015,7 @@ struct server_slot {
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
 
         if (spec) {
-            if (!common_speculative_flush(spec)) {
+            if (common_speculative_flush(spec) != 0) {
                 throw std::runtime_error("failed to flush deferred speculative catch-up before copying slot state");
             }
             common_speculative_discard(spec, other.id);
@@ -1271,7 +1272,7 @@ private:
 
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
-                if (common_speculative_flush(spec.get())) {
+                if (common_speculative_flush(spec.get()) == 0) {
                     slot.prompt_save(*prompt_cache);
                 } else {
                     SLT_WRN(slot, "%s", "failed to flush deferred speculative catch-up - skipping prompt cache save\n");
@@ -2132,7 +2133,7 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (common_speculative_flush(spec.get())) {
+                if (common_speculative_flush(spec.get()) == 0) {
                     if (slot.prompt_save(*prompt_cache)) {
                         SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                         prompt_cache->update();
@@ -2155,7 +2156,7 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        if (common_speculative_flush(spec.get())) {
+        if (common_speculative_flush(spec.get()) == 0) {
             slot.prompt_save(*prompt_cache);
         } else {
             SLT_WRN(slot, "%s", "failed to flush deferred speculative catch-up - skipping prompt cache save\n");
@@ -2214,6 +2215,29 @@ private:
         }
 
         return res;
+    }
+
+    // Flush deferred speculative catch-up before any ctx_tgt decode that overwrites h_nextn_dev.
+    // Only retries after clearing idle slots when ctx_dft reported KV-full (rc == 1).
+    bool flush_speculative_or_retry() {
+        if (!spec) {
+            return true;
+        }
+        int rc = common_speculative_flush(spec.get());
+        if (rc == 1 && try_clear_idle_slots()) {
+            rc = common_speculative_flush(spec.get());
+        }
+        if (rc != 0) {
+            // clear idle slots as well so a poisoned/stale deferred state on an idle slot
+            // cannot keep ctx_dft wedged after abort_all_slots() clears processing slots
+            for (auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    slot.prompt_clear();
+                }
+            }
+            return false;
+        }
+        return true;
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
@@ -3031,7 +3055,7 @@ private:
         for (auto * slot : child_slots) {
             // keep the state that the child task is about to overwrite
             if (prompt_cache) {
-                if (common_speculative_flush(spec.get())) {
+                if (common_speculative_flush(spec.get()) == 0) {
                     if (slot->prompt_save(*prompt_cache)) {
                         prompt_cache->update();
                     }
@@ -3061,6 +3085,11 @@ private:
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+        if (common_speculative_flush(spec.get()) != 0) {
+            SLT_WRN(slot, "%s", "failed to flush deferred speculative catch-up - skipping context checkpoint\n");
+            return;
+        }
+
         const int id_task = slot.task->id;
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
@@ -3124,10 +3153,6 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        if (!common_speculative_flush(spec.get())) {
-            SLT_WRN(slot, "%s", "failed to flush deferred speculative catch-up - skipping context checkpoint\n");
-            return;
-        }
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
@@ -3631,7 +3656,7 @@ private:
                     }
 
                     size_t nwrite_dft = 0;
-                    if (!common_speculative_flush(spec.get()) || !save_slot_draft(filepath, *slot, nwrite_dft)) {
+                    if (common_speculative_flush(spec.get()) != 0 || !save_slot_draft(filepath, *slot, nwrite_dft)) {
                         send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
                         break;
                     }
@@ -4286,7 +4311,7 @@ private:
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
-                            if (!common_speculative_flush(spec.get())) {
+                            if (common_speculative_flush(spec.get()) != 0) {
                                 SLT_WRN(slot, "%s", "failed to flush deferred speculative catch-up before draft checkpoint - skipping draft\n");
                                 return;
                             }
@@ -4861,6 +4886,13 @@ private:
                             break;
                         }
 
+                        // flush any unconsumed deferred speculative catch-up before mtmd decode overwrites h_nextn_dev
+                        if (!flush_speculative_or_retry()) {
+                            SRV_ERR("%s", "failed to flush deferred speculative catch-up before mtmd decode\n");
+                            abort_all_slots("failed to flush deferred speculative catch-up");
+                            return;
+                        }
+
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
@@ -5208,16 +5240,9 @@ private:
         }
 
         // flush any unconsumed deferred speculative catch-up before ctx_tgt overwrites h_nextn_dev
-        if (spec) {
-            bool ok = common_speculative_flush(spec.get());
-            if (!ok && try_clear_idle_slots()) {
-                ok = common_speculative_flush(spec.get());
-            }
-            if (!ok) {
-                SRV_ERR("%s", "failed to flush deferred speculative catch-up before target decode\n");
-                common_speculative_discard(spec.get(), -1);
-                throw std::runtime_error("failed to flush deferred speculative catch-up");
-            }
+        if (!flush_speculative_or_retry()) {
+            SRV_ERR("%s", "failed to flush deferred speculative catch-up before target decode\n");
+            throw std::runtime_error("failed to flush deferred speculative catch-up");
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding

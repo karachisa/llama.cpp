@@ -213,7 +213,7 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
-    virtual bool flush() { return true; }
+    virtual int  flush() { return 0; }
     virtual void discard(llama_seq_id /*seq_id*/) {}
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
@@ -2039,11 +2039,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_pos   pos;
     };
     bool has_deferred = false;
-    std::vector<std::vector<deferred_tok>> deferred_toks;   // [n_seq]
-    std::vector<int32_t>                   deferred_n_keep; // [n_seq] number of tokens kept after accept()
-    std::vector<int32_t>                   deferred_row0;   // [n_seq] h_nextn_dev row offset when dev_rows is true
-    std::vector<std::vector<float>>        deferred_prev_h; // [n_seq][n_embd] pending_h snapshot before process()
-    std::vector<std::vector<float>>        deferred_h;      // [n_seq] host h rows when dev_rows is false
+    std::vector<bool>                      deferred_corrupted; // [n_seq] sticky unrecoverable ctx_dft failure until discard()
+    std::vector<std::vector<deferred_tok>> deferred_toks;      // [n_seq]
+    std::vector<int32_t>                   deferred_n_keep;    // [n_seq] number of tokens kept after accept()
+    std::vector<int32_t>                   deferred_row0;      // [n_seq] h_nextn_dev row offset when dev_rows is true
+    std::vector<std::vector<float>>        deferred_prev_h;    // [n_seq][n_embd] pending_h snapshot before process()
+    std::vector<std::vector<float>>        deferred_h;         // [n_seq] host h rows when dev_rows is false
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -2123,6 +2124,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
+        deferred_corrupted.assign(n_seq, false);
         deferred_toks.assign(n_seq, {});
         deferred_n_keep.assign(n_seq, 0);
         deferred_row0.assign(n_seq, -1);
@@ -2168,7 +2170,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
-    void discard(llama_seq_id seq_id) override {
+    bool has_corrupted() const {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (deferred_corrupted[seq_id]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void clear_deferred_only(llama_seq_id seq_id) {
         if (seq_id < 0) {
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
                 deferred_toks[s].clear();
@@ -2187,6 +2198,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         deferred_row0[seq_id]   = -1;
         deferred_h[seq_id].clear();
         update_has_deferred();
+    }
+
+    void discard(llama_seq_id seq_id) override {
+        if (seq_id < 0) {
+            std::fill(deferred_corrupted.begin(), deferred_corrupted.end(), false);
+            clear_deferred_only(-1);
+            return;
+        }
+        if (seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        deferred_corrupted[seq_id] = false;
+        clear_deferred_only(seq_id);
     }
 
     bool can_defer_batch(const common_batch & batch_in) const {
@@ -2231,9 +2255,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
-    bool flush() override {
+    int flush() override {
+        if (has_corrupted()) {
+            return -1;
+        }
         if (!has_deferred) {
-            return true;
+            return 0;
         }
 
         auto * ctx_tgt = this->params.ctx_tgt;
@@ -2271,23 +2298,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         if (batch.size() == 0) {
-            discard(-1);
-            return true;
+            clear_deferred_only(-1);
+            return 0;
         }
 
         const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (rc != 0) {
             SPC_ERR("flush deferred MTP catch-up failed rc=%d\n", (int) rc);
-            if (rc != 1) {
-                // abort (rc == 2) or fatal error (rc < 0) may have committed earlier ubatches;
-                // discard deferred state so later callers never blindly double-submit
-                discard(-1);
+            if (rc == 1) {
+                // KV pool full before any cells committed; caller may free slots and retry
+                return 1;
             }
-            return false;
+            // abort (rc == 2) or fatal error (rc < 0) may have committed earlier ubatches;
+            // poison affected seqs so subsequent retries fail loudly until explicit discard()
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (deferred_n_keep[seq_id] > 0 && !deferred_toks[seq_id].empty()) {
+                    deferred_corrupted[seq_id] = true;
+                }
+            }
+            clear_deferred_only(-1);
+            return -1;
         }
 
-        discard(-1);
-        return true;
+        clear_deferred_only(-1);
+        return 0;
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -2347,7 +2381,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         // flush any previously deferred catch-up before running a new target batch's hook
-        if (has_deferred && !flush()) {
+        if ((has_deferred || has_corrupted()) && flush() != 0) {
             return false;
         }
 
@@ -2493,6 +2527,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        if (has_corrupted()) {
+            return;
+        }
+
         auto & ctx_tgt = params.ctx_tgt;
         auto & ctx_dft = params.ctx_dft;
 
@@ -2598,7 +2636,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 fused_batch = true;
             } else {
-                if (!flush()) {
+                if (flush() != 0) {
                     return;
                 }
                 batch.clear();
@@ -2646,14 +2684,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         flush();
                     } else {
                         // abort (ret == 2) or fatal error (ret < 0) may have committed earlier ubatches;
-                        // do not re-submit catch-up blindly
-                        discard(-1);
+                        // poison affected seqs so the caller aborts and rebuilds state before continuing
+                        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                            const bool has_def = deferred_n_keep[seq_id] > 0 && !deferred_toks[seq_id].empty();
+                            if (has_def || drafting[seq_id]) {
+                                deferred_corrupted[seq_id] = true;
+                            }
+                        }
+                        clear_deferred_only(-1);
                     }
                 }
                 break;
             }
             if (i == 0 && fused_batch) {
-                discard(-1);
+                clear_deferred_only(-1);
             }
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the
@@ -4042,18 +4086,21 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     }
 }
 
-bool common_speculative_flush(common_speculative * spec) {
+int common_speculative_flush(common_speculative * spec) {
     if (spec == nullptr) {
-        return true;
+        return 0;
     }
 
-    bool ok = true;
+    int res = 0;
     for (auto & impl : spec->impls) {
-        if (!impl->flush()) {
-            ok = false;
+        const int rc = impl->flush();
+        if (rc < 0) {
+            res = -1;
+        } else if (rc > 0 && res == 0) {
+            res = rc;
         }
     }
-    return ok;
+    return res;
 }
 
 void common_speculative_discard(common_speculative * spec, llama_seq_id seq_id) {
