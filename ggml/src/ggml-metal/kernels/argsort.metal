@@ -259,7 +259,10 @@ kernel void kernel_top_k_f32_i32_argmax_part(
         threadgroup  uint * sh_idx [[threadgroup(1)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
-        ushort3   ntg[[threads_per_threadgroup]]) {
+        ushort3   ntg[[threads_per_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort    nsg[[simdgroups_per_threadgroup]]) {
     const uint part    = tgpig.x;
     const uint i01     = tgpig.y;
     const uint i02     = tgpig.z % (uint) args.ne02;
@@ -273,9 +276,9 @@ kernel void kernel_top_k_f32_i32_argmax_part(
 
     const uint tid   = tpitg.x;
     const uint ntg_x = ntg.x;
-    const uint lane  = tid & 31u;
-    const uint wg    = tid >> 5u;
-    const uint nw    = ntg_x >> 5u;
+    const uint lane  = tiisg;
+    const uint wg    = sgitg;
+    const uint nw    = nsg;
 
     const bool aligned      = (((uintptr_t) src0_row) & 15u) == 0u;
     const uint64_t vec_cols = aligned ? ((uint64_t) ncols >> 2u) : 0ull;
@@ -345,16 +348,19 @@ kernel void kernel_top_k_f32_i32_argmax_final(
         threadgroup      uint * sh_idx [[threadgroup(1)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
-        ushort3   ntg[[threads_per_threadgroup]]) {
+        ushort3   ntg[[threads_per_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort    nsg[[simdgroups_per_threadgroup]]) {
     const uint64_t row = (uint64_t) tgpig.x;
     const uint n_parts = (uint) args.n_parts;
     device const uint32_t * row_tmp = tmp + row * (uint64_t) n_parts * 2ull;
 
     const uint tid   = tpitg.x;
     const uint ntg_x = ntg.x;
-    const uint lane  = tid & 31u;
-    const uint wg    = tid >> 5u;
-    const uint nw    = ntg_x >> 5u;
+    const uint lane  = tiisg;
+    const uint wg    = sgitg;
+    const uint nw    = nsg;
 
     uint best_key = 0u;
     uint best_idx = 0xFFFFFFFFu;

@@ -541,6 +541,8 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     auto org_cells = cells;
     auto org_used = used;
     auto org_head = head;
+    auto org_n = n;
+    auto org_rs_z = rs_z;
 
     bool success = true;
 
@@ -555,6 +557,8 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     cells = std::move(org_cells);
     used = org_used;
     head = org_head;
+    n = org_n;
+    rs_z = org_rs_z;
 
     return success;
 }

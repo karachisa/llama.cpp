@@ -4824,9 +4824,24 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_top_k_sparse({  1024, 4, 1, 1 }, 1024, 0)); // top_k == ncols
     test_cases.emplace_back(new test_top_k_sparse({  2049, 4, 1, 1 },  16, 3)); // +-0.0, +-inf, denorm
 
-    // Large-vocab TOP_K(k=1) multi-TG argmax coverage (ties, boundaries, signed zero, inf, non-pow2)
+    // Large-vocab TOP_K(k=1) multi-TG argmax coverage (ties, boundaries, signed zero, inf, NaN, non-pow2)
     struct test_top_k_argmax_edge : public test_top_k {
-        int mode; // 0=ties start/mid/end, 1=signed zero & +-inf, 2=all -inf, 3=cross-partition boundary ties, 4=strided 3D unaligned
+        int mode; // 0=ties start/mid/end, 1=signed zero & +-inf, 2=all -inf, 3=cross-partition boundary ties, 4=strided 3D unaligned, 5=+-qNaN & all-NaN
+        static uint32_t top_k_f2ui(float x) {
+            uint32_t y = 0u;
+            std::memcpy(&y, &x, sizeof(y));
+            if ((y & 0x80000000u) != 0u) {
+                y ^= 0xFFFFFFFFu;
+            } else {
+                y |= 0x80000000u;
+            }
+            return y;
+        }
+        static float bits_to_f32(uint32_t u) {
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(f));
+            return f;
+        }
         test_top_k_argmax_edge(std::array<int64_t, 4> ne, int mode)
             : test_top_k(GGML_TYPE_F32, ne, 1, mode != 4), mode(mode) {}
         std::string vars() override {
@@ -4834,28 +4849,36 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         }
         bool run_whole_graph() override { return true; }
         double err(const float * a, const float * b, size_t n) override {
-            if (mode == 1 || mode == 2) {
-                GGML_UNUSED(n);
-                const int64_t cols = input->ne[0];
-                std::vector<float> src(ggml_nelements(input));
-                ggml_backend_tensor_get(input, src.data(), 0, ggml_nbytes(input));
-                double diff = 0.0;
-                for (int64_t r = 0; r < ggml_nrows(input); ++r) {
-                    const int64_t ia = (int64_t) a[r];
-                    const int64_t ib = (int64_t) b[r];
-                    if (ia < 0 || ia >= cols || ib < 0 || ib >= cols) {
-                        diff += 1.0;
-                        continue;
-                    }
-                    const float va = src[r * cols + ia];
-                    const float vb = src[r * cols + ib];
-                    if (!(va == vb || (std::isinf(va) && std::isinf(vb) && std::signbit(va) == std::signbit(vb)))) {
-                        diff += 1.0;
+            GGML_UNUSED(b);
+            const int64_t cols  = input->ne[0];
+            const int64_t nrows = ggml_nrows(input);
+            GGML_ASSERT((int64_t) n == nrows);
+            std::vector<float> row(cols);
+            double diff = 0.0;
+            for (int64_t r = 0; r < nrows; ++r) {
+                const int64_t i1 = r % input->ne[1];
+                const int64_t i2 = (r / input->ne[1]) % input->ne[2];
+                const int64_t i3 = r / (input->ne[1] * input->ne[2]);
+                ggml_backend_tensor_get(input, row.data(),
+                    i1 * input->nb[1] + i2 * input->nb[2] + i3 * input->nb[3],
+                    cols * sizeof(float));
+                uint32_t best_key = 0u;
+                int64_t  best_idx = -1;
+                for (int64_t i = 0; i < cols; ++i) {
+                    const uint32_t key = top_k_f2ui(row[i]);
+                    if (best_idx < 0 || key > best_key) {
+                        best_key = key;
+                        best_idx = i;
                     }
                 }
-                return diff;
+                const int64_t got = (int64_t) a[r];
+                if (got != best_idx) {
+                    printf("  [argmax_edge mode=%d row=%lld] got=%lld expected=%lld\n",
+                        mode, (long long) r, (long long) got, (long long) best_idx);
+                    diff += 1.0;
+                }
             }
-            return test_top_k::err(a, b, n);
+            return diff;
         }
         ggml_tensor * build_graph(ggml_context * ctx) override {
             if (mode == 4) {
@@ -4902,7 +4925,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
                     } else if (mode == 3) {
                         std::fill(data.begin(), data.end(), -10.0f);
                         // place ties right around 256/1024/2048/4096 boundaries and tail
-                        for (int64_t off : {255LL, 256LL, 1023LL, 1024LL, 2047LL, 2048LL, 4095LL, 4096LL, cols - 5, cols - 4, cols - 1}) {
+                        const std::array<int64_t, 11> offs = {
+                            int64_t(255), int64_t(256), int64_t(1023), int64_t(1024),
+                            int64_t(2047), int64_t(2048), int64_t(4095), int64_t(4096),
+                            cols - 5, cols - 4, cols - 1
+                        };
+                        for (int64_t off : offs) {
                             if (off >= 0 && off < cols) {
                                 data[off] = 3.5f;
                             }
@@ -4922,6 +4950,25 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
                             const int64_t target = 3 + ((r * 1937 + 12345) % (cols - 7));
                             data[target] = 9999.0f;
                         }
+                    } else if (mode == 5) {
+                        const float pqnan = bits_to_f32(0x7FFFFFFFu);
+                        const float nqnan = bits_to_f32(0xFFFFFFFFu);
+                        if (r == 0) {
+                            std::fill(data.begin(), data.end(), nqnan);
+                        } else if (r == 1) {
+                            std::fill(data.begin(), data.end(), pqnan);
+                        } else if (r == 2) {
+                            std::fill(data.begin(), data.end(), -1.0f);
+                            data[cols / 2] = pqnan;
+                            data[cols - 1] = pqnan;
+                        } else {
+                            std::fill(data.begin(), data.end(), nqnan);
+                            if (cols > 200) {
+                                data[100] = -INFINITY;
+                                data[cols - 2] = -0.0f;
+                                data[cols - 1] = +0.0f;
+                            }
+                        }
                     }
                     const int64_t i1 = r % t->ne[1];
                     const int64_t i2 = (r / t->ne[1]) % t->ne[2];
@@ -4931,7 +4978,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             }
         }
     };
-    for (int64_t cols : {16385LL, 248320LL, 262144LL}) {
+    const std::array<int64_t, 3> edge_cols = { int64_t(16385), int64_t(248320), int64_t(262144) };
+    for (int64_t cols : edge_cols) {
         test_cases.emplace_back(new test_top_k_argmax_edge({cols, 1, 1, 1}, 0));
         test_cases.emplace_back(new test_top_k_argmax_edge({cols, 2, 1, 1}, 0));
         test_cases.emplace_back(new test_top_k_argmax_edge({cols, 4, 1, 1}, 0));
@@ -4939,6 +4987,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_top_k_argmax_edge({cols, 2, 1, 1}, 2));
         test_cases.emplace_back(new test_top_k_argmax_edge({cols, 2, 1, 1}, 3));
         test_cases.emplace_back(new test_top_k_argmax_edge({cols, 2, 2, 1}, 4));
+        test_cases.emplace_back(new test_top_k_argmax_edge({cols, 4, 1, 1}, 5));
     }
 
 

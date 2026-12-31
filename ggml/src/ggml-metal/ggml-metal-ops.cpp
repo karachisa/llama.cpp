@@ -8632,7 +8632,7 @@ static int ggml_metal_op_top_k_max_nparts(const ggml_tensor * op) {
     return (int) std::min<int64_t>(OP_TOP_K_ARGMAX_NPART_MAX, std::max<int64_t>(1, nparts));
 }
 
-static void ggml_metal_op_top_k_argmax(ggml_metal_op_t ctx, int idx, int nparts) {
+static bool ggml_metal_op_top_k_argmax(ggml_metal_op_t ctx, int idx, int nparts) {
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
@@ -8647,17 +8647,35 @@ static void ggml_metal_op_top_k_argmax(ggml_metal_op_t ctx, int idx, int nparts)
 
     auto pipeline_part  = ggml_metal_library_get_pipeline_top_k_argmax_part (lib, op);
     auto pipeline_final = ggml_metal_library_get_pipeline_top_k_argmax_final(lib, op);
-    GGML_ASSERT(pipeline_part.pipeline && pipeline_final.pipeline);
+    if (!pipeline_part.pipeline || !pipeline_final.pipeline) {
+        return false;
+    }
 
-    const int nth_part = std::min(nrows <= 2 ? 256 : 128, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_part)) & ~31;
-    GGML_ASSERT(nth_part >= 32);
+    const int tew_part  = ggml_metal_pipeline_thread_execution_width(pipeline_part);
+    const int tew_final = ggml_metal_pipeline_thread_execution_width(pipeline_final);
+    if (tew_part < 8 || tew_final < 8) {
+        return false;
+    }
 
-    int nth_final = 32;
+    const int max_threads_part  = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_part);
+    const int max_threads_final = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_final);
+
+    const int cap_part = std::min(nrows <= 2 ? 256 : 128, max_threads_part);
+    const int nth_part = (cap_part / tew_part) * tew_part;
+
+    int nth_final = std::max(tew_final, 32);
     while (nth_final < nparts && nth_final < 256) {
         nth_final *= 2;
     }
-    nth_final = std::min(nth_final, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_final)) & ~31;
-    GGML_ASSERT(nth_final >= 32);
+    const int cap_final = std::min(nth_final, max_threads_final);
+    nth_final = (cap_final / tew_final) * tew_final;
+
+    if (nth_part < tew_part || nth_part > max_threads_part ||
+        nth_final < tew_final || nth_final > max_threads_final ||
+        (nth_part  + tew_part  - 1) / tew_part  > 32 ||
+        (nth_final + tew_final - 1) / tew_final > 32) {
+        return false;
+    }
 
     ggml_metal_kargs_top_k_argmax args = {
         /*.ne00    =*/ ne00,
@@ -8694,6 +8712,8 @@ static void ggml_metal_op_top_k_argmax(ggml_metal_op_t ctx, int idx, int nparts)
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 1);
     ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, nth_final, 1, 1);
+
+    return true;
 }
 
 static int ggml_metal_op_top_k_bitonic_ncols_thold(void) {
@@ -8738,9 +8758,7 @@ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
 
     if (ggml_metal_op_top_k_use_radix(op)) {
         const int nparts = ggml_metal_op_top_k_max_nparts(op);
-        if (nparts > 1) {
-            ggml_metal_op_top_k_argmax(ctx, idx, nparts);
-        } else {
+        if (nparts <= 1 || !ggml_metal_op_top_k_argmax(ctx, idx, nparts)) {
             ggml_metal_op_top_k_radix(ctx, idx);
         }
     } else {
