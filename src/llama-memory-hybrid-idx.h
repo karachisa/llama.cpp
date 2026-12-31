@@ -221,6 +221,53 @@ public:
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
 
     // Unrolled multi-step MTP support (single complete ubatch with equal-length independent sequences).
+    struct unroll_sinfo_map {
+        bool     unified = false;
+        uint32_t n_seq   = 0;
+        uint32_t seq_len = 0;
+
+        static bool init(
+                const llama_kv_cache::slot_info & sinfo,
+                uint32_t n_seq,
+                uint32_t seq_len,
+                uint32_t n_stream_kv,
+                unroll_sinfo_map & out) {
+            if (n_seq == 0 || seq_len == 0 || n_stream_kv == 0 ||
+                sinfo.empty() || sinfo.idxs.size() != sinfo.strm.size()) {
+                return false;
+            }
+            const uint64_t total = (uint64_t) n_seq * seq_len;
+            const uint64_t n_str = sinfo.n_stream();
+            const uint64_t sz    = sinfo.size();
+
+            if (n_stream_kv == 1 && n_str == 1 && sz == total) {
+                out = { true, n_seq, seq_len };
+            } else if (n_stream_kv > 1 && n_str == n_seq && sz == seq_len) {
+                out = { false, n_seq, seq_len };
+            } else {
+                return false;
+            }
+
+            for (uint32_t s = 0; s < n_str; ++s) {
+                if (sinfo.strm[s] < 0 || (uint32_t) sinfo.strm[s] >= n_stream_kv) {
+                    return false;
+                }
+                if (sinfo.idxs[s].size() != sz) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        uint32_t stream_idx(uint32_t q) const {
+            return unified ? 0u : q;
+        }
+
+        uint32_t token_idx(uint32_t q, uint32_t t) const {
+            return unified ? q * seq_len + t : t;
+        }
+    };
+
     bool has_single_ubatch() const;
 
     // Pre-apply eligibility check: verifies by_order mode, matching KV cache geometry, single ubatch,

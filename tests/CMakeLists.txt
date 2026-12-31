@@ -392,8 +392,9 @@ llama_build_and_test(test-moe-cache-ops.cpp)
 
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
-if (GGML_METAL)
-    llama_build_and_test(test-mtp-unroll-topk.cpp LABEL "main behavior backend" LINK ggml ggml-metal)
+if (GGML_METAL AND GGML_CPU AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-mtp-unroll-topk.cpp LABEL "main behavior backend" LINK ggml ggml-metal llama)
+    target_include_directories(test-mtp-unroll-topk PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 if (BUILD_SHARED_LIBS)

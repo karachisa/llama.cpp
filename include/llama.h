@@ -1127,8 +1127,11 @@ extern "C" {
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
 
+    // Safe upper bound on n_steps accepted by llama_process_mtp_unroll() so the unrolled graph fits graph_max_nodes().
+    #define LLAMA_MTP_UNROLL_MAX_STEPS 8
+
     struct llama_mtp_unroll_params {
-        int32_t n_steps;     // number of draft steps K to unroll (>= 2)
+        int32_t n_steps;     // number of draft steps K to unroll (2 <= n_steps <= LLAMA_MTP_UNROLL_MAX_STEPS)
         int32_t n_seq;       // number of active drafting sequences (>= 1)
         int32_t n_keep;      // identical deferred catch-up tokens per sequence (>= 0)
         int32_t n_step0_tok; // n_seq * (n_keep + 1)

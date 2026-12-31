@@ -2283,40 +2283,73 @@ int32_t llama_context::process_mtp_unroll(
     if (!supports_state_row()) {
         return -1;
     }
-    if (params.n_steps < 2 || params.n_seq < 1 || params.n_keep < 0) {
+    if (params.n_steps < 2 || params.n_steps > LLAMA_MTP_UNROLL_MAX_STEPS || params.n_seq < 1 || params.n_keep < 0) {
         return -1;
     }
 
-    const uint32_t n_steps     = (uint32_t) params.n_steps;
-    const uint32_t n_seq       = (uint32_t) params.n_seq;
-    const uint32_t n_keep      = (uint32_t) params.n_keep;
-    const uint32_t seq_len     = n_keep + n_steps;
-    const uint32_t n_step0_tok = n_seq * (n_keep + 1);
-    const uint32_t n_expected  = n_seq * seq_len;
+    const uint64_t n_steps_u64 = (uint64_t) params.n_steps;
+    const uint64_t n_seq_u64   = (uint64_t) params.n_seq;
+    const uint64_t n_keep_u64  = (uint64_t) params.n_keep;
 
-    if (params.n_step0_tok != (int32_t) n_step0_tok) {
+    if (n_seq_u64 > (uint64_t) cparams.n_seq_max) {
         return -1;
     }
-    if (batch_inp.tokens.size() != (size_t) n_expected) {
+    if (n_keep_u64 > (uint64_t) std::numeric_limits<int32_t>::max() - n_steps_u64) {
         return -1;
     }
-    if (n_expected > cparams.n_batch || n_expected > cparams.n_ubatch) {
+    const uint64_t seq_len_u64 = n_keep_u64 + n_steps_u64;
+    if (seq_len_u64 > (uint64_t) UINT32_MAX) {
+        return -1;
+    }
+    if (n_keep_u64 + 1 > (uint64_t) std::numeric_limits<int32_t>::max() / n_seq_u64) {
+        return -1;
+    }
+    const uint64_t n_step0_tok_u64 = n_seq_u64 * (n_keep_u64 + 1);
+    if (seq_len_u64 > (uint64_t) std::numeric_limits<int32_t>::max() / n_seq_u64) {
+        return -1;
+    }
+    const uint64_t n_expected_u64 = n_seq_u64 * seq_len_u64;
+
+    if (params.n_step0_tok < 0 || (uint64_t) params.n_step0_tok != n_step0_tok_u64) {
+        return -1;
+    }
+    if (batch_inp.tokens.size() != (size_t) n_expected_u64) {
+        return -1;
+    }
+    if (n_expected_u64 > (uint64_t) cparams.n_batch || n_expected_u64 > (uint64_t) cparams.n_ubatch) {
         return -1;
     }
 
-    // Validate exact token layout, single seq_id per token, dev state rows, contiguous positions,
+    const uint32_t n_steps     = (uint32_t) n_steps_u64;
+    const uint32_t n_seq       = (uint32_t) n_seq_u64;
+    const uint32_t n_keep      = (uint32_t) n_keep_u64;
+    const uint32_t seq_len     = (uint32_t) seq_len_u64;
+    const uint32_t n_step0_tok = (uint32_t) n_step0_tok_u64;
+    const uint32_t n_expected  = (uint32_t) n_expected_u64;
+
+    llama_context * state_src     = cparams.ctx_state_src;
+    const ggml_tensor * h_nextn_src = state_src ? state_src->get_h_nextn_dev() : nullptr;
+    if (h_nextn_src == nullptr || h_nextn_src->ne[1] <= 0) {
+        return -1;
+    }
+
+    // Validate exact token layout, single seq_id per token, dev state rows bounds, contiguous positions,
     // and output=true ONLY on each sequence's seed token.
     std::vector<llama_seq_id> expected_seqs(n_seq, -1);
     for (uint32_t q = 0; q < n_seq; ++q) {
         for (uint32_t t = 0; t < seq_len; ++t) {
             const auto & tok = batch_inp.tokens[(size_t) q * seq_len + t];
-            if (tok.id == LLAMA_TOKEN_NULL || tok.embd_row >= 0 || tok.state_row < 0) {
+            if (tok.id == LLAMA_TOKEN_NULL || tok.embd_row >= 0 ||
+                tok.state_row < 0 || tok.state_row >= h_nextn_src->ne[1]) {
                 return -1;
             }
             if (tok.seq_ids.size() != 1) {
                 return -1;
             }
             const llama_seq_id seq_id = *tok.seq_ids.begin();
+            if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
+                return -1;
+            }
             if (t == 0) {
                 expected_seqs[q] = seq_id;
                 for (uint32_t q2 = 0; q2 < q; ++q2) {
@@ -2329,7 +2362,7 @@ int32_t llama_context::process_mtp_unroll(
                     return -1;
                 }
                 const auto & prev = batch_inp.tokens[(size_t) q * seq_len + t - 1];
-                if (tok.pos[0] != prev.pos[0] + 1) {
+                if (prev.pos[0] == std::numeric_limits<llama_pos>::max() || tok.pos[0] != prev.pos[0] + 1) {
                     return -1;
                 }
             }
@@ -2346,20 +2379,6 @@ int32_t llama_context::process_mtp_unroll(
     if (balloc->get_n_tokens() != n_expected || balloc->get_n_outputs() != n_seq) {
         return -1;
     }
-
-    if (!embd_seq.empty() || !embd_span.empty()) {
-        synchronize();
-    }
-    embd_seq.clear();
-    embd_span.clear();
-
-    if (t_compute_start_us == 0) {
-        t_compute_start_us = ggml_time_us();
-    }
-    n_queued_tokens += n_expected;
-
-    output_swaps.clear();
-    embd_batch_idxs.clear();
 
     sched_reserve();
 
@@ -2410,9 +2429,17 @@ int32_t llama_context::process_mtp_unroll(
         }
     }
 
+    // All pre-mutation eligibility checks passed; flush any pending embedding state before mutating.
+    if (!embd_seq.empty() || !embd_span.empty()) {
+        synchronize();
+    }
+    embd_seq.clear();
+    embd_span.clear();
+    output_swaps.clear();
+    embd_batch_idxs.clear();
+
     // Synchronize target's h_nextn write event before reading state_src in step 0.
-    llama_context * state_src     = cparams.ctx_state_src;
-    ggml_backend_t  state_backend = state_src ? backend_from_dev(state_src->h_nextn_dev_dev) : nullptr;
+    ggml_backend_t state_backend = state_src ? backend_from_dev(state_src->h_nextn_dev_dev) : nullptr;
     if (state_src) {
         if (state_src->ev_h_nextn_written_recorded) {
             ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
@@ -2427,26 +2454,36 @@ int32_t llama_context::process_mtp_unroll(
         return -3;
     }
 
-    auto cleanup_applied = [&]() {
+    auto cleanup_applied = [&]() -> bool {
         llama_pos pos_min[LLAMA_MAX_SEQ];
         for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
             pos_min[s] = std::numeric_limits<llama_pos>::max();
         }
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
             const auto & seq_id = ubatch.seq_id[i][0];
-            pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+            if (seq_id >= 0 && seq_id < LLAMA_MAX_SEQ) {
+                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+            }
         }
+        bool ok = true;
         for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
             if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
                 continue;
             }
-            memory->seq_rm(s, pos_min[s], -1);
+            if (!memory->seq_rm(s, pos_min[s], -1)) {
+                LLAMA_LOG_ERROR("%s: failed to roll back seq %d from pos %d\n", __func__, s, (int) pos_min[s]);
+                ok = false;
+            }
         }
+        return ok;
     };
 
     if (!mctx_hyb->kpool_build_unroll(n_steps, n_seq, n_keep, ubatch)) {
-        cleanup_applied();
-        return -3;
+        // No GPU work has been submitted yet; cleanly revert KV/memory metadata and fall back if rollback succeeds.
+        if (!cleanup_applied()) {
+            return -3;
+        }
+        return -1;
     }
 
     // Keep n_outputs == n_seq (1 output per sequence, matching n_outputs_max_per_seq).
@@ -2494,11 +2531,22 @@ int32_t llama_context::process_mtp_unroll(
 
     res->set_inputs(&ubatch);
 
+    if (t_compute_start_us == 0) {
+        t_compute_start_us = ggml_time_us();
+    }
+    n_queued_tokens += n_expected;
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute unrolled MTP graph, status: %d\n", __func__, status);
-        cleanup_applied();
-        ggml_backend_sched_synchronize(sched.get());
+        synchronize();
+        if (state_src && state_backend) {
+            ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
+            state_src->ev_h_nextn_read_recorded = true;
+        }
+        if (!cleanup_applied()) {
+            return -3;
+        }
         switch (status) {
             case GGML_STATUS_ABORTED:      return  2;
             case GGML_STATUS_ALLOC_FAILED: return -2;
@@ -2509,25 +2557,40 @@ int32_t llama_context::process_mtp_unroll(
 
     ggml_tensor * t_tok_ids = res->get_mtp_tok_ids();
     GGML_ASSERT(t_tok_ids != nullptr && t_tok_ids->type == GGML_TYPE_I32);
-    GGML_ASSERT(ggml_nelements(t_tok_ids) == (int64_t) n_steps * n_seq);
+    const size_t n_out_tok = (size_t) n_steps * n_seq;
+    GGML_ASSERT(ggml_nelements(t_tok_ids) == (int64_t) n_out_tok);
+
+    // Pre-fill sentinel before async read so a skipped memcpy on async Metal error is detectable after sync.
+    std::fill(out.tok_ids, out.tok_ids + n_out_tok, LLAMA_TOKEN_NULL);
+
+    // Record ev_h_nextn_read BEFORE get_tensor_async so the small read stays in Metal's pending_gets
+    // and completes via direct memcpy inside synchronize() with no extra Blit CB flush.
+    if (state_src && state_backend) {
+        ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
+        state_src->ev_h_nextn_read_recorded = true;
+    }
 
     ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_tok_ids);
     GGML_ASSERT(backend_res != nullptr);
-    ggml_backend_tensor_get_async(backend_res, t_tok_ids, out.tok_ids, 0, (size_t) n_steps * n_seq * sizeof(llama_token));
+    ggml_backend_tensor_get_async(backend_res, t_tok_ids, out.tok_ids, 0, n_out_tok * sizeof(llama_token));
 
-    if (state_src) {
-        if (state_backend) {
-            ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
-            state_src->ev_h_nextn_read_recorded = true;
+    // Mandatory sync before validating outputs and advancing memory state (Metal defers pending_gets until sync).
+    synchronize();
+
+    const int64_t n_vocab = model.vocab.n_tokens();
+    for (size_t i = 0; i < n_out_tok; ++i) {
+        const llama_token id = out.tok_ids[i];
+        if (id < 0 || (int64_t) id >= n_vocab) {
+            LLAMA_LOG_ERROR("%s: invalid token id %d (n_vocab=%lld) at index %zu after unrolled MTP sync\n",
+                    __func__, (int) id, (long long) n_vocab, i);
+            cleanup_applied();
+            return -3;
         }
     }
 
-    // Advance mctx so llama_memory_hybrid_idx clears mem_idx_stale after the successful batch.
+    // Advance mctx only after sync and validation so mem_idx_stale clears only on verified success.
     while (mctx_hyb->next()) {
     }
-
-    // Mandatory sync before returning because Metal defers pending_gets until synchronize().
-    ggml_backend_sched_synchronize(sched.get());
 
     return 0;
 }

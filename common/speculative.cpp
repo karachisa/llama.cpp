@@ -2051,6 +2051,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     struct {
         uint64_t decode_calls       = 0;
         uint64_t hits               = 0;
+        uint64_t hits_1seq          = 0;
+        uint64_t hits_multi_seq     = 0;
         uint64_t steps_total        = 0;
         uint64_t fb_disabled        = 0;
         uint64_t fb_mem_shared      = 0;
@@ -2171,9 +2173,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     ~common_speculative_impl_draft_mtp() override {
         if (mtp_unroll_stats) {
-            SPC_ERR("mtp_unroll stats: calls=%llu hits=%llu steps=%llu | fb: disabled=%llu mem_shared=%llu chain=%llu no_dev=%llu p_min=%llu prob=%llu catchup_only=%llu lt2=%llu uneq_keep=%llu uneq_steps=%llu pos_gap=%llu batch=%llu kv_full=%llu api=%llu\n",
+            SPC_ERR("mtp_unroll stats: calls=%llu hits=%llu hits1=%llu hitsN=%llu steps=%llu | fb: disabled=%llu mem_shared=%llu chain=%llu no_dev=%llu p_min=%llu prob=%llu catchup_only=%llu lt2=%llu uneq_keep=%llu uneq_steps=%llu pos_gap=%llu batch=%llu kv_full=%llu api=%llu\n",
                     (unsigned long long) unroll_stats.decode_calls,
                     (unsigned long long) unroll_stats.hits,
+                    (unsigned long long) unroll_stats.hits_1seq,
+                    (unsigned long long) unroll_stats.hits_multi_seq,
                     (unsigned long long) unroll_stats.steps_total,
                     (unsigned long long) unroll_stats.fb_disabled,
                     (unsigned long long) unroll_stats.fb_mem_shared,
@@ -2731,100 +2735,117 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             if (can_unroll && !active_seqs.empty()) {
-                const int32_t n_act    = (int32_t) active_seqs.size();
-                const int32_t seq_len  = common_n_keep + common_n_steps;
-                const int32_t n_total  = n_act * seq_len;
-                const int32_t n_b_dft  = (int32_t) llama_n_batch(ctx_dft);
-                const int32_t n_ub_dft = (int32_t) llama_n_ubatch(ctx_dft);
+                const uint64_t n_act_u64   = (uint64_t) active_seqs.size();
+                const uint64_t seq_len_u64 = (uint64_t) common_n_keep + (uint64_t) common_n_steps;
+                const uint64_t n_total_u64 = n_act_u64 * seq_len_u64;
+                const uint64_t n_b_dft     = (uint64_t) llama_n_batch(ctx_dft);
+                const uint64_t n_ub_dft    = (uint64_t) llama_n_ubatch(ctx_dft);
 
-                if (n_total > n_b_dft || n_total > n_ub_dft) {
+                if (common_n_steps > LLAMA_MTP_UNROLL_MAX_STEPS) {
+                    unroll_stats.fb_api_unsupported++;
+                    can_unroll = false;
+                } else if (n_total_u64 > n_b_dft || n_total_u64 > n_ub_dft || n_total_u64 > (uint64_t) std::numeric_limits<int32_t>::max()) {
                     unroll_stats.fb_batch_limit++;
                     can_unroll = false;
                 } else {
+                    const int32_t n_act = (int32_t) n_act_u64;
+                    bool upload_ok = true;
                     for (int32_t q = 0; q < n_act; ++q) {
                         const llama_seq_id seq_id = active_seqs[q];
                         const bool has_def = common_n_keep > 0;
                         const float * upload_h = has_def ? deferred_prev_h[seq_id].data() : pending_h[seq_id].data();
-                        llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, upload_h);
-                    }
-
-                    batch.clear();
-                    for (int32_t q = 0; q < n_act; ++q) {
-                        const llama_seq_id seq_id = active_seqs[q];
-                        auto & dp = dparams[seq_id];
-                        const auto & toks = deferred_toks[seq_id];
-
-                        for (int32_t j = 0; j < common_n_keep; ++j) {
-                            const int32_t idx = batch.add(toks[j].id, toks[j].pos, seq_id, false);
-                            const int32_t h_row_idx = (j == 0) ? (n_batch_tgt + seq_id) : (deferred_row0[seq_id] + j - 1);
-                            batch.set_embd_state_row(idx, h_row_idx);
-                        }
-
-                        {
-                            const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-                            const int32_t h_row_idx = (common_n_keep > 0)
-                                ? (deferred_row0[seq_id] + common_n_keep - 1)
-                                : (n_batch_tgt + seq_id);
-                            batch.set_embd_state_row(idx, h_row_idx);
-                        }
-
-                        for (int32_t s = 1; s < common_n_steps; ++s) {
-                            const int32_t idx = batch.add(dp.id_last, dp.pos0 + s, seq_id, false);
-                            batch.set_embd_state_row(idx, n_batch_tgt + seq_id);
+                        if (!llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, upload_h)) {
+                            upload_ok = false;
+                            break;
                         }
                     }
 
-                    std::vector<llama_token> tok_ids((size_t) common_n_steps * n_act, 0);
-                    llama_mtp_unroll_params uparams = {};
-                    uparams.n_steps     = common_n_steps;
-                    uparams.n_seq       = n_act;
-                    uparams.n_keep      = common_n_keep;
-                    uparams.n_step0_tok = n_act * (common_n_keep + 1);
-
-                    llama_mtp_unroll_out uout = {};
-                    uout.tok_ids = tok_ids.data();
-
-                    const int32_t ret = llama_process_mtp_unroll(ctx_dft, batch.get(), &uparams, &uout);
-                    if (ret == 0) {
-                        if (common_n_keep > 0) {
-                            clear_deferred_only(-1);
-                        }
+                    if (!upload_ok) {
+                        unroll_stats.fb_api_unsupported++;
+                        can_unroll = false;
+                    } else {
+                        batch.clear();
                         for (int32_t q = 0; q < n_act; ++q) {
                             const llama_seq_id seq_id = active_seqs[q];
-                            auto * smpl   = smpls[seq_id].get();
-                            auto & dp     = dparams.at(seq_id);
-                            auto & result = *dp.result;
-                            for (int32_t s = 0; s < common_n_steps; ++s) {
-                                const llama_token id = tok_ids[(size_t) s * n_act + q];
-                                common_sampler_accept(smpl, id, true);
-                                result.push_back(id);
+                            auto & dp = dparams[seq_id];
+                            const auto & toks = deferred_toks[seq_id];
+
+                            for (int32_t j = 0; j < common_n_keep; ++j) {
+                                const int32_t idx = batch.add(toks[j].id, toks[j].pos, seq_id, false);
+                                const int32_t h_row_idx = (j == 0) ? (n_batch_tgt + seq_id) : (deferred_row0[seq_id] + j - 1);
+                                batch.set_embd_state_row(idx, h_row_idx);
                             }
-                            if (result.size() < (size_t) params.n_min) {
-                                result.clear();
+
+                            {
+                                const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
+                                const int32_t h_row_idx = (common_n_keep > 0)
+                                    ? (deferred_row0[seq_id] + common_n_keep - 1)
+                                    : (n_batch_tgt + seq_id);
+                                batch.set_embd_state_row(idx, h_row_idx);
+                            }
+
+                            for (int32_t s = 1; s < common_n_steps; ++s) {
+                                const int32_t idx = batch.add(dp.id_last, dp.pos0 + s, seq_id, false);
+                                batch.set_embd_state_row(idx, n_batch_tgt + seq_id);
                             }
                         }
-                        unroll_stats.hits++;
-                        unroll_stats.steps_total += (uint64_t) common_n_steps * n_act;
-                        return;
-                    }
 
-                    if (ret == 2 || ret < -1) {
-                        // Post-apply abort or fatal error: KV may have been mutated, never fall back to single-step loop.
-                        SPC_ERR("llama_process_mtp_unroll returned %d; poisoning affected sequences\n", (int) ret);
-                        for (llama_seq_id seq_id : active_seqs) {
-                            deferred_corrupted[seq_id] = true;
+                        std::vector<llama_token> tok_ids((size_t) common_n_steps * n_act, LLAMA_TOKEN_NULL);
+                        llama_mtp_unroll_params uparams = {};
+                        uparams.n_steps     = common_n_steps;
+                        uparams.n_seq       = n_act;
+                        uparams.n_keep      = common_n_keep;
+                        uparams.n_step0_tok = (int32_t) ((uint64_t) n_act * ((uint64_t) common_n_keep + 1));
+
+                        llama_mtp_unroll_out uout = {};
+                        uout.tok_ids = tok_ids.data();
+
+                        const int32_t ret = llama_process_mtp_unroll(ctx_dft, batch.get(), &uparams, &uout);
+                        if (ret == 0) {
+                            if (common_n_keep > 0) {
+                                clear_deferred_only(-1);
+                            }
+                            for (int32_t q = 0; q < n_act; ++q) {
+                                const llama_seq_id seq_id = active_seqs[q];
+                                auto * smpl   = smpls[seq_id].get();
+                                auto & dp     = dparams.at(seq_id);
+                                auto & result = *dp.result;
+                                for (int32_t s = 0; s < common_n_steps; ++s) {
+                                    const llama_token id = tok_ids[(size_t) s * n_act + q];
+                                    common_sampler_accept(smpl, id, true);
+                                    result.push_back(id);
+                                }
+                                if (result.size() < (size_t) params.n_min) {
+                                    result.clear();
+                                }
+                            }
+                            unroll_stats.hits++;
+                            if (n_act == 1) {
+                                unroll_stats.hits_1seq++;
+                            } else {
+                                unroll_stats.hits_multi_seq++;
+                            }
+                            unroll_stats.steps_total += (uint64_t) common_n_steps * n_act;
+                            return;
                         }
-                        clear_deferred_only(-1);
-                        return;
-                    }
 
-                    // ret == 1 (KV full) or ret == -1 (ineligible/unsupported before KV mutation): safe fallback.
-                    if (ret == 1) {
-                        unroll_stats.fb_kv_full++;
-                    } else {
-                        unroll_stats.fb_api_unsupported++;
+                        if (ret == 2 || ret < -1) {
+                            // Post-apply abort or fatal error: KV may have been mutated, never clear deferred, fall back, or retry.
+                            SPC_ERR("llama_process_mtp_unroll returned %d; poisoning affected sequences\n", (int) ret);
+                            for (llama_seq_id seq_id : active_seqs) {
+                                deferred_corrupted[seq_id] = true;
+                            }
+                            return;
+                        }
+
+                        // ret == 1 (KV full) or ret == -1 (ineligible/unsupported before KV mutation): safe fallback.
+                        if (ret == 1) {
+                            unroll_stats.fb_kv_full++;
+                        } else {
+                            unroll_stats.fb_api_unsupported++;
+                        }
+                        batch.clear();
                     }
-                    batch.clear();
                 }
             }
         }

@@ -3,6 +3,8 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-metal.h"
+#include "llama.h"
+#include "llama-memory-hybrid-idx.h"
 
 #include <cmath>
 #include <cstdint>
@@ -210,6 +212,87 @@ int main() {
 
     ggml_backend_free(metal);
     ggml_backend_free(cpu);
+
+    // 6. Verify llama_process_mtp_unroll rejects null/invalid params cleanly with -1.
+    {
+        llama_token tok = LLAMA_TOKEN_NULL;
+        llama_mtp_unroll_params up = { LLAMA_MTP_UNROLL_MAX_STEPS + 1, 1, 0, 1 };
+        llama_mtp_unroll_out uo = { &tok };
+        const bool ok_null =
+            llama_process_mtp_unroll(nullptr, nullptr, nullptr, nullptr) == -1 &&
+            llama_process_mtp_unroll(nullptr, nullptr, &up, &uo) == -1;
+        printf("[%s] %-32s\n", ok_null ? "PASS" : "FAIL", "unroll_api_null_guard");
+        if (!ok_null) {
+            fails++;
+        }
+    }
+
+    // 7. Verify unified-pool vs per-stream physical cell mapping helper.
+    {
+        using smap_t = llama_memory_hybrid_idx_context::unroll_sinfo_map;
+        auto make_sinfo = [](const std::vector<llama_seq_id> & strm, const std::vector<std::vector<uint32_t>> & idxs) {
+            llama_kv_cache::slot_info si;
+            si.s0 = 0;
+            si.s1 = 0;
+            si.strm = strm;
+            si.idxs = idxs;
+            return si;
+        };
+
+        bool ok = true;
+
+        // Unified dual-slot: n_stream_kv=1, n_seq=2, seq_len=5 -> sinfo.n_stream=1, sinfo.size=10
+        {
+            smap_t m;
+            auto si = make_sinfo({ 0 }, { { 10, 11, 12, 13, 14, 20, 21, 22, 23, 24 } });
+            ok = ok && smap_t::init(si, 2, 5, 1, m) && m.unified;
+            ok = ok && m.stream_idx(0) == 0 && m.stream_idx(1) == 0;
+            ok = ok && si.idxs[m.stream_idx(0)][m.token_idx(0, 0)] == 10;
+            ok = ok && si.idxs[m.stream_idx(0)][m.token_idx(0, 4)] == 14;
+            ok = ok && si.idxs[m.stream_idx(1)][m.token_idx(1, 0)] == 20;
+            ok = ok && si.idxs[m.stream_idx(1)][m.token_idx(1, 4)] == 24;
+        }
+
+        // Per-stream dual-slot: n_stream_kv=2, n_seq=2, seq_len=5 -> sinfo.n_stream=2, sinfo.size=5
+        {
+            smap_t m;
+            auto si = make_sinfo({ 0, 1 }, { { 10, 11, 12, 13, 14 }, { 20, 21, 22, 23, 24 } });
+            ok = ok && smap_t::init(si, 2, 5, 2, m) && !m.unified;
+            ok = ok && m.stream_idx(0) == 0 && m.stream_idx(1) == 1;
+            ok = ok && si.idxs[m.stream_idx(0)][m.token_idx(0, 2)] == 12;
+            ok = ok && si.idxs[m.stream_idx(1)][m.token_idx(1, 3)] == 23;
+        }
+
+        // Unified single-slot: n_stream_kv=1, n_seq=1, seq_len=4
+        {
+            smap_t m;
+            auto si = make_sinfo({ 0 }, { { 5, 6, 7, 8 } });
+            ok = ok && smap_t::init(si, 1, 4, 1, m) && m.unified;
+            ok = ok && si.idxs[m.stream_idx(0)][m.token_idx(0, 3)] == 8;
+        }
+
+        // Reject invalid combinations
+        {
+            smap_t m;
+            // unified cache with 2 streams in sinfo
+            ok = ok && !smap_t::init(make_sinfo({ 0, 1 }, { { 0, 1 }, { 2, 3 } }), 2, 2, 1, m);
+            // non-unified cache with 1 stream in sinfo for 2 seqs
+            ok = ok && !smap_t::init(make_sinfo({ 0 }, { { 0, 1, 2, 3 } }), 2, 2, 2, m);
+            // wrong total size
+            ok = ok && !smap_t::init(make_sinfo({ 0 }, { { 0, 1, 2 } }), 2, 2, 1, m);
+            // out-of-range stream index
+            ok = ok && !smap_t::init(make_sinfo({ 1 }, { { 0, 1, 2, 3 } }), 2, 2, 1, m);
+            // mismatched idxs row length
+            ok = ok && !smap_t::init(make_sinfo({ 0, 1 }, { { 0, 1 }, { 2 } }), 2, 2, 2, m);
+            // uint32 overflow in n_seq * seq_len
+            ok = ok && !smap_t::init(make_sinfo({ 0 }, { { 0 } }), 65536u, 65536u, 1, m);
+        }
+
+        printf("[%s] %-32s\n", ok ? "PASS" : "FAIL", "unroll_sinfo_map_unified");
+        if (!ok) {
+            fails++;
+        }
+    }
 
     printf("test-mtp-unroll-topk: %d failures\n", fails);
     return fails == 0 ? 0 : 1;
