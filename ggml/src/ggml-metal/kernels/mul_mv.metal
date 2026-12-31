@@ -3299,7 +3299,9 @@ void kernel_mul_mv_iq4_xs_f32_impl(
     const short ib = it/2;
     const short il = it%2;
 
-    shmem_f32[tiisg] = kvalues_iq4nl_f[tiisg%16];
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = kvalues_iq4nl_f[tiisg%16];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float4 yl[4];
@@ -3316,6 +3318,9 @@ void kernel_mul_mv_iq4_xs_f32_impl(
         yl[3] = y4[5];
 
         for (short row = 0; row < NR0; ++row) {
+            if (first_row + row >= args.ne0) {
+                break;
+            }
             device const block_iq4_xs & xb = x[row*ns01 + ibl];
             const uint2 q4 = *(device const uint2 *)(xb.qs + 16*ib + 8*il);
 
@@ -3886,10 +3891,12 @@ kernel void kernel_mul_mv_id(
     device char * dst_cur = dst + (i1*args.ne0 + i2*args.ne1*args.ne0)*sizeof(float);
 
     if (i02 == -1) {
-        device float * dst_f32 = (device float *) dst_cur;
-        const ushort nth = ntg.x*ntg.y*ntg.z;
-        for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
-            dst_f32[i0] = 0.0f;
+        if (tgpig.x == 0 && tgpig.y == 0) {
+            device float * dst_f32 = (device float *) dst_cur;
+            const ushort nth = ntg.x*ntg.y*ntg.z;
+            for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
+                dst_f32[i0] = 0.0f;
+            }
         }
         return;
     }

@@ -1971,10 +1971,14 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     const int64_t nh      = q->ne[1];
     const int64_t n_batch = q->ne[2];
 
+    const int     def_nsg   = OP_LIGHTNING_INDEXER_NSG;
+    const int     def_nkptg = OP_LIGHTNING_INDEXER_NKPSG * def_nsg;
+    const int16_t def_nbptg = (n_batch >= 16) ? OP_LIGHTNING_INDEXER_NBPTG_PREFILL : OP_LIGHTNING_INDEXER_NBPTG;
+
     int     variant = 0;
-    int     nsg     = OP_LIGHTNING_INDEXER_NSG;
-    int     nkptg   = OP_LIGHTNING_INDEXER_NKPSG * nsg;
-    int16_t nbptg   = (n_batch >= 16) ? OP_LIGHTNING_INDEXER_NBPTG_PREFILL : OP_LIGHTNING_INDEXER_NBPTG;
+    int     nsg     = def_nsg;
+    int     nkptg   = def_nkptg;
+    int16_t nbptg   = def_nbptg;
 
     if (props_dev->has_tensor && nh == 4 && n_batch >= 16) {
         if (k->type == GGML_TYPE_F16 && !has_idx &&
@@ -1993,6 +1997,13 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     }
 
     auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, has_idx, nbptg, variant);
+    if (variant != 0 && (!pipeline.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < 32*nsg)) {
+        variant  = 0;
+        nsg      = def_nsg;
+        nkptg    = def_nkptg;
+        nbptg    = def_nbptg;
+        pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, has_idx, nbptg, variant);
+    }
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc,

@@ -253,10 +253,19 @@ else()
             VERBATIM
         )
 
+        set(AIR_FA_AUX_TENSOR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/fa_aux_tensor.air")
+        add_custom_command(
+            OUTPUT ${AIR_FA_AUX_TENSOR}
+            COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS_TENSOR} -DGGML_METAL_HAS_TENSOR -DGGML_METAL_HAS_BF16 -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels/fa_aux.metal -o ${AIR_FA_AUX_TENSOR}
+            DEPENDS kernels/fa_aux.metal kernels/common.h kernels/dequantize.h ${METALLIB_COMMON} ggml-metal-impl.h
+            COMMENT "Compiling kernels/fa_aux.metal (tensor API)"
+            VERBATIM
+        )
+
         add_custom_command(
             OUTPUT ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
-            COMMAND xcrun -sdk ${METAL_SDK} metallib ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_GDN_TENSOR} -o ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
-            DEPENDS ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_GDN_TENSOR}
+            COMMAND xcrun -sdk ${METAL_SDK} metallib ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_GDN_TENSOR} ${AIR_FA_AUX_TENSOR} -o ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
+            DEPENDS ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_GDN_TENSOR} ${AIR_FA_AUX_TENSOR}
             COMMENT "Linking tensor API Metal kernels into ggml-tensor.metallib"
         )
 
@@ -269,7 +278,7 @@ else()
         COMMAND rm -f ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-common.h
         COMMAND rm -f ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-metal-impl.h
         COMMAND rm -rf ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels
-        DEPENDS ${AIR_FILES} ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_GDN_TENSOR}
+        DEPENDS ${AIR_FILES} ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_GDN_TENSOR} ${AIR_FA_AUX_TENSOR}
         COMMENT "Linking Metal kernels into default.metallib"
     )
 

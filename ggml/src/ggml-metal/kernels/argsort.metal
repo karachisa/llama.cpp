@@ -504,6 +504,10 @@ kernel void kernel_top_k_f32_i32(
         }
     }
 
+    // Ensure every SIMD group has finished reading histo[]/extra[] (including on early break)
+    // before any warp overwrites histo[] with per-warp compaction totals below.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     // deterministic compaction: rank the kept elements by column order, so the
     // result does not depend on the thread scheduling
     const uint threshold = prefix;

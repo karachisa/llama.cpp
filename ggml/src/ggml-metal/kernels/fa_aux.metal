@@ -790,12 +790,12 @@ kernel void kernel_lightning_indexer_nax(
             const int   ik   = i_kv_0 + ik_l;
             if (tb < n_tok && ik < args.n_kv) {
                 const int i_b = i_batch_0 + ib + tb;
-                const float4 wv = *(device const float4 *) (w + (uint64_t) i_b*args.nbw1 + (uint64_t) i_stream*args.nbw3);
+                device const float * pw = (device const float *) (w + (uint64_t) i_b*args.nbw1 + (uint64_t) i_stream*args.nbw3);
                 const short rbase = tb * 4;
-                const float score = max(ss[(rbase + 0)*NK + ik_l], 0.0f)*wv.x
-                                  + max(ss[(rbase + 1)*NK + ik_l], 0.0f)*wv.y
-                                  + max(ss[(rbase + 2)*NK + ik_l], 0.0f)*wv.z
-                                  + max(ss[(rbase + 3)*NK + ik_l], 0.0f)*wv.w;
+                const float score = max(ss[(rbase + 0)*NK + ik_l], 0.0f)*pw[0]
+                                  + max(ss[(rbase + 1)*NK + ik_l], 0.0f)*pw[1]
+                                  + max(ss[(rbase + 2)*NK + ik_l], 0.0f)*pw[2]
+                                  + max(ss[(rbase + 3)*NK + ik_l], 0.0f)*pw[3];
                 device const half  * pm = (device const half  *) (m   + (uint64_t) i_b*args.nbm1 + (uint64_t) (i_stream % args.mask_ne3)*args.nbm3);
                 device       float * pd = (device       float *) (dst + (uint64_t) i_b*args.nb1  + (uint64_t) i_stream*args.nb3);
                 pd[ik] = score + (float) pm[ik];
@@ -899,12 +899,12 @@ kernel void kernel_lightning_indexer_nax_f16_direct(
             const int   ik   = i_kv_0 + ik_l;
             if (tb < n_tok && ik < args.n_kv) {
                 const int i_b = i_batch_0 + ib + tb;
-                const float4 wv = *(device const float4 *) (w + (uint64_t) i_b*args.nbw1 + (uint64_t) i_stream*args.nbw3);
+                device const float * pw = (device const float *) (w + (uint64_t) i_b*args.nbw1 + (uint64_t) i_stream*args.nbw3);
                 const short rbase = tb * 4;
-                const float score = max(ss[(rbase + 0)*NK + ik_l], 0.0f)*wv.x
-                                  + max(ss[(rbase + 1)*NK + ik_l], 0.0f)*wv.y
-                                  + max(ss[(rbase + 2)*NK + ik_l], 0.0f)*wv.z
-                                  + max(ss[(rbase + 3)*NK + ik_l], 0.0f)*wv.w;
+                const float score = max(ss[(rbase + 0)*NK + ik_l], 0.0f)*pw[0]
+                                  + max(ss[(rbase + 1)*NK + ik_l], 0.0f)*pw[1]
+                                  + max(ss[(rbase + 2)*NK + ik_l], 0.0f)*pw[2]
+                                  + max(ss[(rbase + 3)*NK + ik_l], 0.0f)*pw[3];
                 device const half  * pm = (device const half  *) (m   + (uint64_t) i_b*args.nbm1 + (uint64_t) (i_stream % args.mask_ne3)*args.nbm3);
                 device       float * pd = (device       float *) (dst + (uint64_t) i_b*args.nb1  + (uint64_t) i_stream*args.nb3);
                 pd[ik] = score + (float) pm[ik];
