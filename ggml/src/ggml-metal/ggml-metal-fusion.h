@@ -56,6 +56,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_PLE_CONV_REPLAY, // GET_ROWS + CONCAT + CPY + CONT + CONV_2D_DW + CONT + UNARY(silu)
     GGML_METAL_FUSION_PLE_CONV_CACHE,  // CONCAT + CPY + CONV_2D_DW + CONT + UNARY(silu)
     GGML_METAL_FUSION_FILL_CONCAT_SET_ROWS, // FILL(0.0f) + CONCAT(dim=0) + [RESHAPE/VIEW] + SET_ROWS
+    GGML_METAL_FUSION_KPOOL_MEAN,           // GET_ROWS + [RESHAPE/VIEW] + CONT + ADDx3 + SCALE
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

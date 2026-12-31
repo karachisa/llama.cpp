@@ -2731,6 +2731,279 @@ struct test_gdn_prologue : public test_case {
 };
 
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
+struct test_kpool_mean : public test_case {
+    const int64_t   D;
+    const int64_t   N;
+    const int64_t   n_cells;
+    const ggml_type src_type;
+    const bool      packed_272;
+    const int       variant;
+    // variant:
+    //   0: positive kpool mean only (arbitrary/repeated/padding cells)
+    //   1: positive full chain with RMS_NORM + MUL + RESHAPE[D,1,N] + IMROPE (6->1 + 3->1 = 2 dispatches)
+    //   2: negative reversed view slices (1, 0, 2, 3)
+    //   3: negative wrong view nb[1] (via extra slice offset) -> scale = 0.5f
+    //   4: negative non-zero scale bias = 1.0f
+    //   5: negative external consumer on RESHAPE
+    //   6: negative reversed ADD operand order add(v1, cont)
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "KPOOL_MEAN";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        if (variant == 1) {
+            return test_case::max_nmse_err();
+        }
+        return 0.0;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(D, N, n_cells, src_type, packed_272, variant);
+    }
+
+    test_kpool_mean(int64_t D, int64_t N, int64_t n_cells, ggml_type src_type, bool packed_272, int variant = 0)
+        : D(D), N(N), n_cells(n_cells), src_type(src_type), packed_272(packed_272), variant(variant) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * src;
+        if (packed_272) {
+            // Physical row stores [raw D | pooled D], matching Qwen4 Q8_0 272 B nb01
+            ggml_tensor * storage = ggml_new_tensor_2d(ctx, src_type, 2 * D, n_cells);
+            src = ggml_view_2d(ctx, storage, D, n_cells, storage->nb[1], 0);
+        } else {
+            src = ggml_new_tensor_2d(ctx, src_type, D, n_cells);
+        }
+
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * N);
+        ggml_set_name(idxs, "pool_idxs");
+
+        ggml_tensor * rows = ggml_get_rows(ctx, src, idxs);
+        rows = ggml_reshape_3d(ctx, rows, D, 4, N);
+
+        int slice_order[4] = { 0, 1, 2, 3 };
+        if (variant == 2) {
+            slice_order[0] = 1;
+            slice_order[1] = 0;
+        }
+
+        ggml_tensor * pooled = nullptr;
+        for (int i = 0; i < 4; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx, rows, D, N, rows->nb[2], (size_t) slice_order[i] * rows->nb[1]);
+            if (i == 0) {
+                pooled = ggml_cont(ctx, slice);
+            } else if (variant == 6 && i == 1) {
+                pooled = ggml_add(ctx, slice, pooled);
+            } else {
+                pooled = ggml_add(ctx, pooled, slice);
+            }
+        }
+
+        const float sc   = (variant == 3) ? 0.5f : 0.25f;
+        const float bias = (variant == 4) ? 1.0f : 0.0f;
+        pooled = (variant == 4) ? ggml_scale_bias(ctx, pooled, sc, bias) : ggml_scale(ctx, pooled, sc);
+
+        ggml_tensor * ext_keep = nullptr;
+        if (variant == 5) {
+            ext_keep = ggml_scale(ctx, rows, 1.0f);
+        }
+
+        if (variant == 1) {
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+            ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * N);
+            pooled = ggml_mul(ctx, ggml_rms_norm(ctx, pooled, 1e-6f), w);
+            pooled = ggml_reshape_3d(ctx, pooled, D, 1, N);
+            int sections[4] = { 11, 11, 10, 0 };
+            pooled = ggml_rope_multi(ctx, pooled, pos, nullptr, 64, sections, GGML_ROPE_TYPE_IMROPE, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        }
+
+        if (ext_keep) {
+            if (gf) {
+                ggml_build_forward_expand(gf, pooled);
+            }
+            ggml_set_name(ext_keep, "ext_keep");
+            return ext_keep;
+        }
+        ggml_set_name(pooled, "out");
+        return pooled;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != NULL) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                if (strcmp(t->name, "pool_idxs") == 0) {
+                    // Arbitrary, repeated, and padding physical cells
+                    for (size_t i = 0; i < data.size(); ++i) {
+                        const int32_t pattern[8] = { 7, 0, 7, (int32_t) (n_cells - 1), 3, 3, 3, 3 };
+                        data[i] = (int32_t) ((pattern[i % 8] + (i / 8) * 5) % n_cells);
+                    }
+                } else {
+                    for (size_t i = 0; i < data.size(); ++i) {
+                        data[i] = (int32_t) ((i * 13 + 2) % 256);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+struct test_rms_norm_mul_rope_c2c : public test_case {
+    const int64_t D;
+    const int64_t H;
+    const int64_t T;
+    const int64_t B;
+    const int     mode;
+    const int     variant;
+    // variant:
+    //   0: positive exact shape, 1D w_mul
+    //   1: positive 2D->3D indexer K with RESHAPE [D, T] -> [D, 1, T]
+    //   2: positive strided Qcur (nb1 = 2*D*4)
+    //   3: positive swapped mul(w, rms)
+    //   4: positive in-place rope (ggml_rope_multi_inplace / rope_ext_inplace)
+    //   5: positive 2D->3D with per-token w_mul [D, T]
+    //   6: positive YaRN (ext_factor = 1.0f)
+    //   7: negative mul(rms, rms)
+    //   8: negative n_dims = 128
+    //   9: negative freq_factors != nullptr
+    //  10: negative external consumer on intermediate reshape
+    //  11: negative non-zero view_offs intermediate
+    //  12: negative non-inplace cross-row-aliased? (covered by view_offs) -> IMROPE sect_dims=0 (if valid) / swapped non-contig w
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_ROPE_C2C";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(D, H, T, B, mode, variant);
+    }
+
+    test_rms_norm_mul_rope_c2c(int64_t D, int64_t H, int64_t T, int64_t B, int mode, int variant)
+        : D(D), H(H), T(T), B(B), mode(mode), variant(variant) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const bool is_2d = (variant == 1 || variant == 5 || variant == 10);
+        ggml_tensor * src0;
+        if (variant == 2) {
+            ggml_tensor * full = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D * 2, H, T);
+            src0 = ggml_view_3d(ctx, full, D, H, T,
+                    ggml_element_size(full) * D * 2,
+                    ggml_element_size(full) * D * 2 * H, 0);
+        } else if (is_2d) {
+            src0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, T);
+        } else {
+            src0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, T, B);
+        }
+
+        ggml_tensor * rms = ggml_rms_norm(ctx, src0, 1e-6f);
+
+        ggml_tensor * w = nullptr;
+        if (variant == 3) {
+            w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, T, B);
+        } else if (variant == 5) {
+            w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, T);
+        } else if (variant == 12) {
+            ggml_tensor * wb = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, D);
+            w = ggml_transpose(ctx, ggml_view_2d(ctx, wb, 1, D, wb->nb[1], 0));
+            if (gf) {
+                ggml_build_forward_expand(gf, w);
+            }
+        } else {
+            w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+        }
+
+        ggml_tensor * mul;
+        if (variant == 7) {
+            mul = ggml_mul(ctx, rms, rms);
+        } else if (variant == 3) {
+            mul = ggml_mul(ctx, w, rms);
+        } else {
+            mul = ggml_mul(ctx, rms, w);
+        }
+
+        ggml_tensor * rope_in = mul;
+        ggml_tensor * ext_keep = nullptr;
+        if (is_2d) {
+            rope_in = ggml_reshape_3d(ctx, mul, D, 1, T);
+            if (variant == 10) {
+                ext_keep = ggml_scale(ctx, rope_in, 1.0f);
+            }
+        } else if (variant == 11) {
+            ggml_tensor * pad = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, 1, B);
+            ggml_tensor * cat = ggml_concat(ctx, mul, pad, 2);
+            rope_in = ggml_view_4d(ctx, cat, D, H, T, B, cat->nb[1], cat->nb[2], cat->nb[3], cat->nb[2]);
+        }
+
+        const bool is_imrope = (mode == GGML_ROPE_TYPE_IMROPE);
+        const int64_t n_pos = T * (is_imrope ? 4 : 1);
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pos);
+
+        const int n_dims = (variant == 8) ? 128 : 64;
+        const bool is_yarn = (variant == 6);
+        const int n_ctx_orig = is_yarn ? 4096 : 0;
+        const float freq_base  = is_yarn ? 1000000.0f : 10000.0f;
+        const float freq_scale = is_yarn ? (1.0f / 64.0f) : 1.0f;
+        const float ext_factor = is_yarn ? 1.0f : 0.0f;
+        ggml_tensor * freq = (variant == 9) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_dims / 2) : nullptr;
+        if (freq) {
+            ggml_set_name(freq, "freq_factors");
+        }
+
+        int sections[4] = { 11, 11, 10, 0 };
+        ggml_tensor * out;
+        if (variant == 4) {
+            out = is_imrope
+                ? ggml_rope_multi_inplace(ctx, rope_in, pos, freq, n_dims, sections, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f)
+                : ggml_rope_ext_inplace(ctx, rope_in, pos, freq, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+        } else if (is_imrope) {
+            out = ggml_rope_multi(ctx, rope_in, pos, freq, n_dims, sections, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+        } else {
+            out = ggml_rope_ext(ctx, rope_in, pos, freq, n_dims, mode, n_ctx_orig, freq_base, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+        }
+
+        if (ext_keep) {
+            if (gf) {
+                ggml_build_forward_expand(gf, out);
+            }
+            ggml_set_name(ext_keep, "ext_keep");
+            return ext_keep;
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != NULL) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = (int32_t) ((i * 17 + 5) % 512);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "freq_factors") == 0) {
+                init_tensor_uniform(t, 0.9f, 1.1f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_fill_concat_set_rows : public test_case {
     const int64_t   ne_raw;
     const int64_t   ne_pad;
@@ -5824,6 +6097,23 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 3, 16, GGML_TYPE_F32,  GGML_TYPE_I64, 9)); // non-zero view_offs
     test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 2, 16, GGML_TYPE_F32,  GGML_TYPE_I64, 10)); // multi-dim idx
     test_cases.emplace_back(new test_fill_concat_set_rows(50,  14,  3, 16, GGML_TYPE_Q8_0, GGML_TYPE_I64, 0)); // Q8_0 unaligned
+
+    // kpool mean: GET_ROWS + [RESHAPE/VIEW] + CONT + ADDx3 + SCALE (M3-C2b-1)
+    for (ggml_type src_type : { GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        test_cases.emplace_back(new test_kpool_mean(128, 1, 16, src_type, true,  0)); // 272 B stride for Q8_0
+        test_cases.emplace_back(new test_kpool_mean(128, 3, 16, src_type, true,  0));
+        test_cases.emplace_back(new test_kpool_mean(128, 16, 32, src_type, false, 0));
+        test_cases.emplace_back(new test_kpool_mean(256, 2, 16, src_type, true,  0));
+    }
+    test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_Q8_0, true, 1)); // full C2b-1 + C2c chain
+    test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_F32,  true, 1));
+    // Negative cases
+    test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_Q8_0, true, 2)); // reversed view order
+    test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_Q8_0, true, 3)); // scale=0.5f
+    test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_F32,  true, 4)); // bias=1.0f
+    test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_Q8_0, true, 5)); // ext consumer
+    test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_F32,  true, 6)); // reversed add order
+    test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_BF16, true, 0)); // unsupported BF16
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

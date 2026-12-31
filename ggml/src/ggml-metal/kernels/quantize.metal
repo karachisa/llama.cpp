@@ -881,3 +881,91 @@ template [[host_name("kernel_fill_concat_set_rows_i64_bf16")]] kernel fill_conca
 template [[host_name("kernel_fill_concat_set_rows_i32_bf16")]] kernel fill_concat_set_rows_f_t kernel_fill_concat_set_rows_f<int32_t, bfloat>;
 #endif
 
+// Fused kpool mean: GET_ROWS + RESHAPE[D,4,N] + VIEW x 4 + CONT + ADD x 3 + SCALE(0.25f)
+// Indexes source rows strictly by physical byte stride args.nb01 (e.g. 272 B for Q8_0 kpool cache).
+// Uses safe math mode + left-associative (((a + b) + c) + d) * 0.25f for 0-ULP parity vs unfused.
+[[host_name("kernel_kpool_mean_q8_0_f32")]]
+kernel void kernel_kpool_mean_q8_0_f32(
+        constant ggml_metal_kargs_kpool_mean & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint    tiitg[[thread_index_in_threadgroup]],
+        uint3   tptg [[threads_per_threadgroup]]) {
+#pragma METAL fp math_mode(safe)
+    const int32_t n = tgpig.x;
+    if (n >= args.ne_out) {
+        return;
+    }
+
+    const int32_t r0 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 0) * args.nb10))[0];
+    const int32_t r1 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 1) * args.nb10))[0];
+    const int32_t r2 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 2) * args.nb10))[0];
+    const int32_t r3 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 3) * args.nb10))[0];
+
+    const device block_q8_0 * s0 = (const device block_q8_0 *)(src0 + (uint64_t) r0 * args.nb01);
+    const device block_q8_0 * s1 = (const device block_q8_0 *)(src0 + (uint64_t) r1 * args.nb01);
+    const device block_q8_0 * s2 = (const device block_q8_0 *)(src0 + (uint64_t) r2 * args.nb01);
+    const device block_q8_0 * s3 = (const device block_q8_0 *)(src0 + (uint64_t) r3 * args.nb01);
+
+    device float4x4 * pdst = (device float4x4 *)(dst + (uint64_t) n * args.nb1);
+    const int32_t nt = args.ne00 / 16;
+
+    for (int32_t ind = tiitg; ind < nt; ind += tptg.x) {
+        const int32_t blk = ind / 2;
+        const short   il  = (short)(ind % 2);
+        float4x4 a, b, c, d;
+        dequantize_q8_0(s0 + blk, il, a);
+        dequantize_q8_0(s1 + blk, il, b);
+        dequantize_q8_0(s2 + blk, il, c);
+        dequantize_q8_0(s3 + blk, il, d);
+
+        float4x4 out;
+        for (int i = 0; i < 4; ++i) {
+            out[i] = (((a[i] + b[i]) + c[i]) + d[i]) * 0.25f;
+        }
+        pdst[ind] = out;
+    }
+}
+
+template<typename T0>
+kernel void kernel_kpool_mean_f_f32(
+        constant ggml_metal_kargs_kpool_mean & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint    tiitg[[thread_index_in_threadgroup]],
+        uint3   tptg [[threads_per_threadgroup]]) {
+#pragma METAL fp math_mode(safe)
+    const int32_t n = tgpig.x;
+    if (n >= args.ne_out) {
+        return;
+    }
+
+    const int32_t r0 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 0) * args.nb10))[0];
+    const int32_t r1 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 1) * args.nb10))[0];
+    const int32_t r2 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 2) * args.nb10))[0];
+    const int32_t r3 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 3) * args.nb10))[0];
+
+    const device T0 * s0 = (const device T0 *)(src0 + (uint64_t) r0 * args.nb01);
+    const device T0 * s1 = (const device T0 *)(src0 + (uint64_t) r1 * args.nb01);
+    const device T0 * s2 = (const device T0 *)(src0 + (uint64_t) r2 * args.nb01);
+    const device T0 * s3 = (const device T0 *)(src0 + (uint64_t) r3 * args.nb01);
+
+    device float * pdst = (device float *)(dst + (uint64_t) n * args.nb1);
+
+    for (int32_t ind = tiitg; ind < args.ne00; ind += tptg.x) {
+        const float a = (float) s0[ind];
+        const float b = (float) s1[ind];
+        const float c = (float) s2[ind];
+        const float d = (float) s3[ind];
+        pdst[ind] = (((a + b) + c) + d) * 0.25f;
+    }
+}
+
+typedef decltype(kernel_kpool_mean_f_f32<float>) kpool_mean_f_t;
+template [[host_name("kernel_kpool_mean_f16_f32")]] kernel kpool_mean_f_t kernel_kpool_mean_f_f32<half>;
+template [[host_name("kernel_kpool_mean_f32_f32")]] kernel kpool_mean_f_t kernel_kpool_mean_f_f32<float>;
+

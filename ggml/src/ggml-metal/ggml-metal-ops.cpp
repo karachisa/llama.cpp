@@ -1922,6 +1922,54 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
             if (fid == GGML_METAL_FUSION_SSM_CONV_REPLAY || fid == GGML_METAL_FUSION_PLE_CONV_REPLAY) {
                 return ggml_metal_op_conv_state_fused(ctx, idx, fusion, n);
             }
+            if (fid == GGML_METAL_FUSION_KPOOL_MEAN) {
+                ggml_tensor * gr    = ctx->node(idx);
+                ggml_tensor * scale = ctx->node(idx + 5);
+                const ggml_tensor * src   = gr->src[0];
+                const ggml_tensor * idx_t = gr->src[1];
+
+                auto pipeline = ggml_metal_library_get_pipeline_kpool_mean(ctx->lib, src->type);
+                const int max_threads = pipeline.pipeline ? ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) : 0;
+
+                const int32_t d  = (int32_t) gr->ne[0];
+                const int32_t nt = (src->type == GGML_TYPE_Q8_0) ? (d / 16) : d;
+                const int nth    = std::min(nt, max_threads);
+
+                if (pipeline.pipeline && nth > 0 && max_threads >= nth) {
+                    ctx->count_fusions(fusion);
+
+                    for (int i = 1; i < n; ++i) {
+                        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
+                            ggml_metal_op_concurrency_reset(ctx);
+                            break;
+                        }
+                    }
+
+                    ggml_metal_kargs_kpool_mean args = {
+                        /*.ne00   =*/ d,
+                        /*.ne_out =*/ (int32_t) scale->ne[1],
+                        /*.nb01   =*/ src->nb[1],
+                        /*.nb10   =*/ idx_t->nb[0],
+                        /*.nb1    =*/ scale->nb[1],
+                    };
+
+                    ggml_metal_encoder_t enc = ctx->enc;
+                    ggml_metal_encoder_set_pipeline(enc, pipeline);
+                    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+                    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(src),   1);
+                    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(idx_t), 2);
+                    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale), 3);
+
+                    ggml_metal_encoder_dispatch_threadgroups(enc, args.ne_out, 1, 1, nth, 1, 1);
+
+                    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+                        GGML_LOG_DEBUG("%s: fuse: KPOOL_MEAN (%s, d=%d, n=%d, nb01=%llu)\n", __func__,
+                                ggml_type_name(src->type), d, args.ne_out, (unsigned long long) args.nb01);
+                    }
+
+                    return n;
+                }
+            }
         }
         if (const ggml_tensor * li = ggml_metal_find_fused_lightning_indexer(ctx, idx)) {
             ctx->deferred_indexer_get_rows[li] = ctx->node(idx);

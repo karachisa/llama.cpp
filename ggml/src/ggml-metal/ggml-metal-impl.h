@@ -1674,6 +1674,14 @@ typedef struct {
 } ggml_metal_kargs_fill_concat_set_rows;
 
 typedef struct {
+    int32_t  ne00;
+    int32_t  ne_out;
+    uint64_t nb01;
+    uint64_t nb10;
+    uint64_t nb1;
+} ggml_metal_kargs_kpool_mean;
+
+typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
 
