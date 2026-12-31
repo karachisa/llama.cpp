@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <set>
 #include <string>
@@ -2082,7 +2083,18 @@ static bool ggml_metal_fusion_check_fill_concat_set_rows(
     const int64_t ne_raw = k_raw->ne[0];
     const int64_t ne_pad = fill->ne[0];
     const int64_t ne_tot = concat->ne[0];
-    if (ne_raw <= 0 || ne_pad <= 0 || ne_raw + ne_pad != ne_tot) {
+    const int64_t n_rows = k_raw->ne[1];
+    const int64_t ne02   = k_raw->ne[2];
+    const int64_t ne03   = k_raw->ne[3];
+    if (ne_raw <= 0 || ne_raw > INT32_MAX ||
+        ne_pad <= 0 || ne_pad > INT32_MAX ||
+        ne_tot <= 0 || ne_tot > INT32_MAX ||
+        ne_pad != ne_tot - ne_raw) {
+        return false;
+    }
+    if (n_rows <= 0 || n_rows > INT32_MAX ||
+        ne02   <= 0 || ne02   > INT32_MAX ||
+        ne03   <= 0 || ne03   > INT32_MAX) {
         return false;
     }
     if (!ggml_is_contiguous_rows(k_raw) || !ggml_is_contiguous(concat)) {
@@ -2107,7 +2119,13 @@ static bool ggml_metal_fusion_check_fill_concat_set_rows(
     if (dst_cache->type != set->type || set_src0->type != GGML_TYPE_F32) {
         return false;
     }
-    if (set->type == GGML_TYPE_Q8_0 && (ne_raw % 32 != 0 || ne_pad % 32 != 0)) {
+    const int64_t blck = ggml_blck_size(set->type);
+    if (blck <= 0 || ne_raw % blck != 0 || ne_pad % blck != 0 || ne_tot % blck != 0) {
+        return false;
+    }
+    const int64_t nk_raw = ne_raw / blck;
+    const int64_t nk_tot = ne_tot / blck;
+    if (nk_raw <= 0 || nk_raw > INT32_MAX || nk_tot <= 0 || nk_tot > INT32_MAX) {
         return false;
     }
 
@@ -2205,6 +2223,17 @@ static bool ggml_metal_fusion_check_fill_concat_set_rows(
         if (!k_raw->data || !row_idxs->data || !dst_cache->data || !set->data) {
             return false;
         }
+        const size_t idx_elem_sz = ggml_type_size(row_idxs->type);
+        if (((uintptr_t) row_idxs->data % idx_elem_sz) != 0 || (row_idxs->nb[0] % idx_elem_sz) != 0) {
+            return false;
+        }
+        if (((uintptr_t) k_raw->data % 4) != 0 || (k_raw->nb[1] % 4) != 0) {
+            return false;
+        }
+        const size_t dst_align = (set->type == GGML_TYPE_F32) ? 4 : 2;
+        if (((uintptr_t) set->data % dst_align) != 0 || (set->nb[1] % dst_align) != 0) {
+            return false;
+        }
         if (ggml_metal_fusion_overlap(set, k_raw) ||
             ggml_metal_fusion_overlap(set, row_idxs) ||
             ggml_metal_fusion_overlap(dst_cache, k_raw) ||
@@ -2254,7 +2283,7 @@ static bool ggml_metal_fusion_check_kpool_mean(
     }
 
     const int64_t D = gr->ne[0];
-    if (D <= 0 || gr->ne[2] != 1 || gr->ne[3] != 1 || !ggml_is_contiguous(gr)) {
+    if (D <= 0 || D > INT32_MAX || gr->ne[2] != 1 || gr->ne[3] != 1 || !ggml_is_contiguous(gr)) {
         return false;
     }
     if (src->type == GGML_TYPE_Q8_0 && (D % 32 != 0)) {
@@ -2264,17 +2293,28 @@ static bool ggml_metal_fusion_check_kpool_mean(
         return false;
     }
     const int64_t N = gr->ne[1] / 4;
+    if (N <= 0 || N > INT32_MAX / 4) {
+        return false;
+    }
 
-    if (cont->op != GGML_OP_CONT || cont->type != GGML_TYPE_F32 || (cont->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+    auto is_contig_dn = [&](const ggml_tensor * t) {
+        return t->ne[0] == D && t->ne[1] == N && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+    };
+
+    if (cont->op != GGML_OP_CONT || cont->type != GGML_TYPE_F32 ||
+        (cont->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || !is_contig_dn(cont)) {
         return false;
     }
-    if (add1->op != GGML_OP_ADD || add1->src[0] != cont || add1->type != GGML_TYPE_F32 || (add1->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+    if (add1->op != GGML_OP_ADD || add1->src[0] != cont || add1->type != GGML_TYPE_F32 ||
+        (add1->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || !is_contig_dn(add1)) {
         return false;
     }
-    if (add2->op != GGML_OP_ADD || add2->src[0] != add1 || add2->type != GGML_TYPE_F32 || (add2->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+    if (add2->op != GGML_OP_ADD || add2->src[0] != add1 || add2->type != GGML_TYPE_F32 ||
+        (add2->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || !is_contig_dn(add2)) {
         return false;
     }
-    if (add3->op != GGML_OP_ADD || add3->src[0] != add2 || add3->type != GGML_TYPE_F32 || (add3->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+    if (add3->op != GGML_OP_ADD || add3->src[0] != add2 || add3->type != GGML_TYPE_F32 ||
+        (add3->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || !is_contig_dn(add3)) {
         return false;
     }
 
@@ -2306,18 +2346,22 @@ static bool ggml_metal_fusion_check_kpool_mean(
             return false;
         }
         if (v[i]->nb[0] != sizeof(float) ||
-            v[i]->nb[1] != (size_t) (4 * D * sizeof(float)) ||
-            v[i]->view_offs != (size_t) (i * D * sizeof(float))) {
+            v[i]->nb[1] != (size_t) (4ull * (uint64_t) D * sizeof(float)) ||
+            v[i]->view_offs != (size_t) ((uint64_t) i * (uint64_t) D * sizeof(float))) {
             return false;
         }
     }
 
-    // Strictly validate SCALE(0.25f, bias=0.0f)
+    // Strictly validate SCALE(0.25f, bias=+0.0f exact bit pattern)
     if (scale->op != GGML_OP_SCALE || scale->src[0] != add3 || scale->src[1] != nullptr ||
         scale->type != GGML_TYPE_F32) {
         return false;
     }
-    if (ggml_get_op_params_f32(scale, 0) != 0.25f || ggml_get_op_params_f32(scale, 1) != 0.0f) {
+    const float sc   = ggml_get_op_params_f32(scale, 0);
+    const float bias = ggml_get_op_params_f32(scale, 1);
+    uint32_t bias_bits = 0;
+    memcpy(&bias_bits, &bias, sizeof(bias_bits));
+    if (sc != 0.25f || bias_bits != 0) {
         return false;
     }
     if (scale->ne[0] != D || scale->ne[1] != N || scale->ne[2] != 1 || scale->ne[3] != 1 ||
@@ -2368,6 +2412,10 @@ static bool ggml_metal_fusion_check_kpool_mean(
         raw_ops[j] = gf->nodes[raw_idxs[j]]->op;
     }
 
+    if (scale->view_src != nullptr) {
+        return false;
+    }
+
     const int outs[1] = { raw_scale };
     if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, raw_ops, outs, 1)) {
         return false;
@@ -2375,6 +2423,16 @@ static bool ggml_metal_fusion_check_kpool_mean(
 
     if (mode == GGML_METAL_FUSION_FULL) {
         if (!src->data || !idx_t->data || !scale->data) {
+            return false;
+        }
+        if (((uintptr_t) scale->data % 16) != 0 || (scale->nb[1] % 16) != 0) {
+            return false;
+        }
+        if (((uintptr_t) idx_t->data % 4) != 0 || (idx_t->nb[0] % 4) != 0) {
+            return false;
+        }
+        const size_t src_align = (src->type == GGML_TYPE_F32) ? 4 : 2;
+        if (((uintptr_t) src->data % src_align) != 0 || (src->nb[1] % src_align) != 0) {
             return false;
         }
         if (ggml_metal_fusion_overlap(scale, src) ||

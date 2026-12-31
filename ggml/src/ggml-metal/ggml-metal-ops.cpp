@@ -990,16 +990,16 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
             auto pipeline = ggml_metal_library_get_pipeline_fill_concat_set_rows(ctx->lib, row_idxs->type, set->type);
             const int max_threads = pipeline.pipeline ? ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) : 0;
 
-            const int32_t blck   = (int32_t) ggml_blck_size(set->type);
-            const int32_t nk_raw = (int32_t) (k_raw->ne[0] / blck);
-            const int32_t nk_tot = (int32_t) (concat->ne[0] / blck);
+            const int64_t blck   = ggml_blck_size(set->type);
+            const int32_t nk_raw = blck > 0 ? (int32_t) (k_raw->ne[0] / blck) : 0;
+            const int32_t nk_tot = blck > 0 ? (int32_t) (concat->ne[0] / blck) : 0;
 
             int nth = 32;
             while (nth < nk_tot && nth < max_threads) {
                 nth *= 2;
             }
             int nrptg = 1;
-            if (nth > nk_tot) {
+            if (nk_tot > 0 && nth > nk_tot) {
                 nrptg = (nth + nk_tot - 1) / nk_tot;
                 nth   = nk_tot;
                 if (nrptg * nth > max_threads) {
@@ -1008,7 +1008,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
             }
             nth = std::min(nth, nk_tot);
 
-            if (pipeline.pipeline && nth > 0 && nrptg > 0 && max_threads >= nth * nrptg) {
+            if (pipeline.pipeline && blck > 0 && nk_tot > 0 && nth > 0 && nrptg > 0 && max_threads >= nth * nrptg) {
                 ctx->count_fusions(fusion);
 
                 for (int i = 1; i < n; ++i) {
@@ -1036,7 +1036,8 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(row_idxs), 2);
                 ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(set),      3);
 
-                ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne01 + nrptg - 1) / nrptg, 1, 1, nth, nrptg, 1);
+                const uint32_t ng0 = (uint32_t) (((uint64_t) args.ne01 + (uint64_t) nrptg - 1) / (uint64_t) nrptg);
+                ggml_metal_encoder_dispatch_threadgroups(enc, ng0, 1, 1, nth, nrptg, 1);
 
                 if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
                     GGML_LOG_DEBUG("%s: fuse: FILL + CONCAT + SET_ROWS (%s, %s)\n", __func__,

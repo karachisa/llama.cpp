@@ -821,19 +821,19 @@ kernel void kernel_fill_concat_set_rows_q8_0(
         uint3               tgpig[[threadgroup_position_in_grid]],
         uint                tiitg[[thread_index_in_threadgroup]],
         uint3               tptg [[threads_per_threadgroup]]) {
-    const int32_t i01 = tgpig.x * tptg.y + tiitg / tptg.x;
-    if (i01 >= args.ne01) {
+    const uint64_t i01 = (uint64_t) tgpig.x * (uint64_t) tptg.y + (uint64_t) (tiitg / tptg.x);
+    if (i01 >= (uint64_t) args.ne01) {
         return;
     }
 
-    const TI i1 = ((const device TI *) ((const device char *) src1 + (uint64_t) i01 * args.nb10))[0];
+    const TI i1 = ((const device TI *) ((const device char *) src1 + i01 * args.nb10))[0];
 
-          device block_q8_0 * dst_row = (      device block_q8_0 *) ((      device char *) dst  + (uint64_t) i1  * args.nb1);
-    const device float      * src_row = (const device float      *) ((const device char *) src0 + (uint64_t) i01 * args.nb01);
+          device block_q8_0 * dst_row = (      device block_q8_0 *) ((      device char *) dst  + (uint64_t) i1 * args.nb1);
+    const device float      * src_row = (const device float      *) ((const device char *) src0 + i01 * args.nb01);
 
-    for (int32_t ind = tiitg % tptg.x; ind < args.nk_tot; ind += tptg.x) {
-        if (ind < args.nk_raw) {
-            quantize_q8_0<float>(src_row + QK8_0 * ind, dst_row[ind]);
+    for (uint32_t ind = tiitg % tptg.x; ind < (uint32_t) args.nk_tot; ind += tptg.x) {
+        if (ind < (uint32_t) args.nk_raw) {
+            quantize_q8_0<float>(src_row + (uint64_t) QK8_0 * (uint64_t) ind, dst_row[ind]);
         } else {
             dst_row[ind].d = half(0);
             for (int j = 0; j < QK8_0; ++j) {
@@ -852,18 +852,18 @@ kernel void kernel_fill_concat_set_rows_f(
         uint3               tgpig[[threadgroup_position_in_grid]],
         uint                tiitg[[thread_index_in_threadgroup]],
         uint3               tptg [[threads_per_threadgroup]]) {
-    const int32_t i01 = tgpig.x * tptg.y + tiitg / tptg.x;
-    if (i01 >= args.ne01) {
+    const uint64_t i01 = (uint64_t) tgpig.x * (uint64_t) tptg.y + (uint64_t) (tiitg / tptg.x);
+    if (i01 >= (uint64_t) args.ne01) {
         return;
     }
 
-    const TI i1 = ((const device TI *) ((const device char *) src1 + (uint64_t) i01 * args.nb10))[0];
+    const TI i1 = ((const device TI *) ((const device char *) src1 + i01 * args.nb10))[0];
 
-          device TD    * dst_row = (      device TD    *) ((      device char *) dst  + (uint64_t) i1  * args.nb1);
-    const device float * src_row = (const device float *) ((const device char *) src0 + (uint64_t) i01 * args.nb01);
+          device TD    * dst_row = (      device TD    *) ((      device char *) dst  + (uint64_t) i1 * args.nb1);
+    const device float * src_row = (const device float *) ((const device char *) src0 + i01 * args.nb01);
 
-    for (int32_t ind = tiitg % tptg.x; ind < args.nk_tot; ind += tptg.x) {
-        dst_row[ind] = ind < args.nk_raw ? (TD) src_row[ind] : (TD) 0.0f;
+    for (uint32_t ind = tiitg % tptg.x; ind < (uint32_t) args.nk_tot; ind += tptg.x) {
+        dst_row[ind] = ind < (uint32_t) args.nk_raw ? (TD) src_row[ind] : (TD) 0.0f;
     }
 }
 
@@ -894,15 +894,15 @@ kernel void kernel_kpool_mean_q8_0_f32(
         uint    tiitg[[thread_index_in_threadgroup]],
         uint3   tptg [[threads_per_threadgroup]]) {
 #pragma METAL fp math_mode(safe)
-    const int32_t n = tgpig.x;
-    if (n >= args.ne_out) {
+    const uint32_t n = tgpig.x;
+    if (n >= (uint32_t) args.ne_out) {
         return;
     }
 
-    const int32_t r0 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 0) * args.nb10))[0];
-    const int32_t r1 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 1) * args.nb10))[0];
-    const int32_t r2 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 2) * args.nb10))[0];
-    const int32_t r3 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 3) * args.nb10))[0];
+    const int32_t r0 = ((const device int32_t *)(src1 + (4ull * (uint64_t) n + 0ull) * args.nb10))[0];
+    const int32_t r1 = ((const device int32_t *)(src1 + (4ull * (uint64_t) n + 1ull) * args.nb10))[0];
+    const int32_t r2 = ((const device int32_t *)(src1 + (4ull * (uint64_t) n + 2ull) * args.nb10))[0];
+    const int32_t r3 = ((const device int32_t *)(src1 + (4ull * (uint64_t) n + 3ull) * args.nb10))[0];
 
     const device block_q8_0 * s0 = (const device block_q8_0 *)(src0 + (uint64_t) r0 * args.nb01);
     const device block_q8_0 * s1 = (const device block_q8_0 *)(src0 + (uint64_t) r1 * args.nb01);
@@ -910,11 +910,11 @@ kernel void kernel_kpool_mean_q8_0_f32(
     const device block_q8_0 * s3 = (const device block_q8_0 *)(src0 + (uint64_t) r3 * args.nb01);
 
     device float4x4 * pdst = (device float4x4 *)(dst + (uint64_t) n * args.nb1);
-    const int32_t nt = args.ne00 / 16;
+    const uint32_t nt = (uint32_t) args.ne00 / 16u;
 
-    for (int32_t ind = tiitg; ind < nt; ind += tptg.x) {
-        const int32_t blk = ind / 2;
-        const short   il  = (short)(ind % 2);
+    for (uint32_t ind = tiitg; ind < nt; ind += tptg.x) {
+        const uint32_t blk = ind / 2u;
+        const short    il  = (short)(ind % 2u);
         float4x4 a, b, c, d;
         dequantize_q8_0(s0 + blk, il, a);
         dequantize_q8_0(s1 + blk, il, b);
@@ -939,15 +939,15 @@ kernel void kernel_kpool_mean_f_f32(
         uint    tiitg[[thread_index_in_threadgroup]],
         uint3   tptg [[threads_per_threadgroup]]) {
 #pragma METAL fp math_mode(safe)
-    const int32_t n = tgpig.x;
-    if (n >= args.ne_out) {
+    const uint32_t n = tgpig.x;
+    if (n >= (uint32_t) args.ne_out) {
         return;
     }
 
-    const int32_t r0 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 0) * args.nb10))[0];
-    const int32_t r1 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 1) * args.nb10))[0];
-    const int32_t r2 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 2) * args.nb10))[0];
-    const int32_t r3 = ((const device int32_t *)(src1 + (uint64_t)(4 * n + 3) * args.nb10))[0];
+    const int32_t r0 = ((const device int32_t *)(src1 + (4ull * (uint64_t) n + 0ull) * args.nb10))[0];
+    const int32_t r1 = ((const device int32_t *)(src1 + (4ull * (uint64_t) n + 1ull) * args.nb10))[0];
+    const int32_t r2 = ((const device int32_t *)(src1 + (4ull * (uint64_t) n + 2ull) * args.nb10))[0];
+    const int32_t r3 = ((const device int32_t *)(src1 + (4ull * (uint64_t) n + 3ull) * args.nb10))[0];
 
     const device T0 * s0 = (const device T0 *)(src0 + (uint64_t) r0 * args.nb01);
     const device T0 * s1 = (const device T0 *)(src0 + (uint64_t) r1 * args.nb01);
@@ -956,7 +956,7 @@ kernel void kernel_kpool_mean_f_f32(
 
     device float * pdst = (device float *)(dst + (uint64_t) n * args.nb1);
 
-    for (int32_t ind = tiitg; ind < args.ne00; ind += tptg.x) {
+    for (uint32_t ind = tiitg; ind < (uint32_t) args.ne00; ind += tptg.x) {
         const float a = (float) s0[ind];
         const float b = (float) s1[ind];
         const float c = (float) s2[ind];
