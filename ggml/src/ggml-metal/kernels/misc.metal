@@ -1256,7 +1256,9 @@ kernel void kernel_top_k_rows(
         c = -1;
     }
 
-    top_k_rows_store_val<T>(dst_row, d, c, c >= 0);
+    if (d < args.n_res) {
+        top_k_rows_store_val<T>(dst_row, d, c, c >= 0);
+    }
 }
 
 typedef decltype(kernel_top_k_rows<int32_t>) kernel_top_k_rows_i_t;
@@ -1373,8 +1375,8 @@ static inline void top_k_rows_grouped_i32_impl(
     constexpr int N_SG       = BLOCK_SIZE / N_SIMDWIDTH;
 
     // 1-bit-per-pick union bitset: I32 row list ignores per-query visibility bits
-    const int n_words = (args.n_pick + 31) >> 5;
-    for (int w = tiitg; w < n_words; w += BLOCK_SIZE) {
+    const uint64_t n_words = ((uint64_t) max(args.n_pick, 0) + 31ull) >> 5;
+    for (uint64_t w = (uint64_t) tiitg; w < n_words; w += BLOCK_SIZE) {
         atomic_store_explicit(&rows_of[w], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(USE_SMEM ? mem_flags::mem_threadgroup : mem_flags::mem_device);
@@ -1404,8 +1406,8 @@ static inline void top_k_rows_grouped_i32_impl(
     // Compact set bits in ascending pick order, 32 picks per thread (8192 picks per iteration)
     int n_listed = 0;
     int iter = 0;
-    for (int w0 = 0; w0 < n_words; w0 += BLOCK_SIZE, ++iter) {
-        const int w_idx = w0 + tiitg;
+    for (uint64_t w0 = 0; w0 < n_words; w0 += BLOCK_SIZE, ++iter) {
+        const uint64_t w_idx = w0 + (uint64_t) tiitg;
         uint32_t word = (w_idx < n_words) ? atomic_load_explicit(&rows_of[w_idx], memory_order_relaxed) : 0u;
         const uint local_cnt = (uint) popcount(word);
 
@@ -1426,7 +1428,7 @@ static inline void top_k_rows_grouped_i32_impl(
 
         if (word != 0u) {
             int out_idx = n_listed + (int) (before + sg_prefix);
-            const int p_base = w_idx << 5;
+            const int p_base = (int) (w_idx << 5);
             while (word != 0u) {
                 const int b = (int) ctz(word);
                 word &= word - 1u;
@@ -1482,9 +1484,9 @@ static inline void top_k_rows_grouped_mask_impl(
     const int ppw_shift  = 5 - shift_bits;
     const int ppw_mask   = ppw - 1;
     const uint32_t entry_mask = (shift_bits == 5) ? 0xFFFFFFFFu : ((1u << (1 << shift_bits)) - 1u);
-    const int n_words    = (args.n_pick + ppw - 1) >> ppw_shift;
+    const uint64_t n_words    = ((uint64_t) max(args.n_pick, 0) + (uint64_t) (ppw - 1)) >> ppw_shift;
 
-    for (int w = tiitg; w < n_words; w += BLOCK_SIZE) {
+    for (uint64_t w = (uint64_t) tiitg; w < n_words; w += BLOCK_SIZE) {
         atomic_store_explicit(&rows_of[w], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(USE_SMEM ? mem_flags::mem_threadgroup : mem_flags::mem_device);
@@ -1515,8 +1517,8 @@ static inline void top_k_rows_grouped_mask_impl(
     // Compact marked picks in ascending pick order, one packed word per thread
     int n_listed = 0;
     int iter = 0;
-    for (int w0 = 0; w0 < n_words; w0 += BLOCK_SIZE, ++iter) {
-        const int w_idx = w0 + tiitg;
+    for (uint64_t w0 = 0; w0 < n_words; w0 += BLOCK_SIZE, ++iter) {
+        const uint64_t w_idx = w0 + (uint64_t) tiitg;
         const uint32_t word = (w_idx < n_words) ? atomic_load_explicit(&rows_of[w_idx], memory_order_relaxed) : 0u;
         uint local_cnt = 0u;
         if (word != 0u) {
@@ -1543,7 +1545,7 @@ static inline void top_k_rows_grouped_mask_impl(
 
         if (word != 0u) {
             int out_idx = n_listed + (int) (before + sg_prefix);
-            const int p_base = w_idx << ppw_shift;
+            const int p_base = (int) (w_idx << ppw_shift);
             for (int s = 0; s < ppw; ++s) {
                 const uint32_t rows = (word >> (s << shift_bits)) & entry_mask;
                 if (rows != 0u) {
@@ -1603,7 +1605,7 @@ kernel void kernel_top_k_rows_grouped(
 
     const int shift_bits = top_k_rows_mask_shift_bits(args.n_group);
     const int ppw_shift  = 5 - shift_bits;
-    const int n_words_mask = (args.n_pick + (32 >> shift_bits) - 1) >> ppw_shift;
+    const uint64_t n_words_mask = ((uint64_t) max(args.n_pick, 0) + (uint64_t) (32u >> shift_bits) - 1ull) >> ppw_shift;
 
     if (FC_top_k_rows_use_smem) {
         threadgroup atomic_uint * rows_of = (threadgroup atomic_uint *) shmem;
@@ -1611,8 +1613,8 @@ kernel void kernel_top_k_rows_grouped(
             args, top_k, score, blocks, extra, dst, rows_of, sh_sg_count,
             g, i2, i3, (int) tiitg, tiisg, sgitg);
     } else {
-        const uint64_t ig = ((uint64_t) i3 * args.ne2 + i2) * args.n_grp1 + g;
-        device atomic_uint * rows_of = (device atomic_uint *) scratch + ig * (uint64_t) n_words_mask;
+        const uint64_t ig = ((uint64_t) i3 * (uint64_t) args.ne2 + (uint64_t) i2) * (uint64_t) args.n_grp1 + (uint64_t) g;
+        device atomic_uint * rows_of = (device atomic_uint *) scratch + ig * n_words_mask;
         top_k_rows_grouped_mask_impl<T, false>(
             args, top_k, score, blocks, extra, dst, rows_of, sh_sg_count,
             g, i2, i3, (int) tiitg, tiisg, sgitg);
@@ -1639,7 +1641,7 @@ kernel void kernel_top_k_rows_grouped_i32(
 
     threadgroup uint sh_sg_count[2][8];
 
-    const int n_words_i32 = (args.n_pick + 31) >> 5;
+    const uint64_t n_words_i32 = ((uint64_t) max(args.n_pick, 0) + 31ull) >> 5;
 
     if (FC_top_k_rows_use_smem) {
         threadgroup atomic_uint * rows_of = (threadgroup atomic_uint *) shmem;
@@ -1647,8 +1649,8 @@ kernel void kernel_top_k_rows_grouped_i32(
             args, top_k, score, blocks, extra, dst, rows_of, sh_sg_count,
             g, i2, i3, (int) tiitg, tiisg, sgitg);
     } else {
-        const uint64_t ig = ((uint64_t) i3 * args.ne2 + i2) * args.n_grp1 + g;
-        device atomic_uint * rows_of = (device atomic_uint *) scratch + ig * (uint64_t) n_words_i32;
+        const uint64_t ig = ((uint64_t) i3 * (uint64_t) args.ne2 + (uint64_t) i2) * (uint64_t) args.n_grp1 + (uint64_t) g;
+        device atomic_uint * rows_of = (device atomic_uint *) scratch + ig * n_words_i32;
         top_k_rows_grouped_i32_impl<false>(
             args, top_k, score, blocks, extra, dst, rows_of, sh_sg_count,
             g, i2, i3, (int) tiitg, tiisg, sgitg);
@@ -1807,8 +1809,10 @@ kernel void kernel_top_k_rows_dual(
         c = -1;
     }
 
-    dst_i32_row[d]  = c;
-    dst_mask_row[d] = (c >= 0) ? T(0.0f) : T(-INFINITY);
+    if (d < args.n_res) {
+        dst_i32_row[d]  = c;
+        dst_mask_row[d] = (c >= 0) ? T(0.0f) : T(-INFINITY);
+    }
 }
 
 typedef decltype(kernel_top_k_rows_dual<half>)  kernel_top_k_rows_dual_h_t;
@@ -1838,9 +1842,9 @@ static inline void top_k_rows_grouped_dual_impl(
     const int ppw_shift  = 5 - shift_bits;
     const int ppw_mask   = ppw - 1;
     const uint32_t entry_mask = (shift_bits == 5) ? 0xFFFFFFFFu : ((1u << (1 << shift_bits)) - 1u);
-    const int n_words    = (args.n_pick + ppw - 1) >> ppw_shift;
+    const uint64_t n_words    = ((uint64_t) max(args.n_pick, 0) + (uint64_t) (ppw - 1)) >> ppw_shift;
 
-    for (int w = tiitg; w < n_words; w += BLOCK_SIZE) {
+    for (uint64_t w = (uint64_t) tiitg; w < n_words; w += BLOCK_SIZE) {
         atomic_store_explicit(&rows_of[w], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(USE_SMEM ? mem_flags::mem_threadgroup : mem_flags::mem_device);
@@ -1871,8 +1875,8 @@ static inline void top_k_rows_grouped_dual_impl(
 
     int n_listed = 0;
     int iter = 0;
-    for (int w0 = 0; w0 < n_words; w0 += BLOCK_SIZE, ++iter) {
-        const int w_idx = w0 + tiitg;
+    for (uint64_t w0 = 0; w0 < n_words; w0 += BLOCK_SIZE, ++iter) {
+        const uint64_t w_idx = w0 + (uint64_t) tiitg;
         const uint32_t word = (w_idx < n_words) ? atomic_load_explicit(&rows_of[w_idx], memory_order_relaxed) : 0u;
         uint local_cnt = 0u;
         if (word != 0u) {
@@ -1899,7 +1903,7 @@ static inline void top_k_rows_grouped_dual_impl(
 
         if (word != 0u) {
             int out_idx = n_listed + (int) (before + sg_prefix);
-            const int p_base = w_idx << ppw_shift;
+            const int p_base = (int) (w_idx << ppw_shift);
             for (int s = 0; s < ppw; ++s) {
                 const uint32_t rows = (word >> (s << shift_bits)) & entry_mask;
                 if (rows != 0u) {
@@ -1979,7 +1983,7 @@ kernel void kernel_top_k_rows_grouped_dual(
 
     const int shift_bits = top_k_rows_mask_shift_bits(args.n_group);
     const int ppw_shift  = 5 - shift_bits;
-    const int n_words_mask = (args.n_pick + (32 >> shift_bits) - 1) >> ppw_shift;
+    const uint64_t n_words_mask = ((uint64_t) max(args.n_pick, 0) + (uint64_t) (32u >> shift_bits) - 1ull) >> ppw_shift;
 
     if (FC_top_k_rows_use_smem) {
         threadgroup atomic_uint * rows_of = (threadgroup atomic_uint *) shmem;
@@ -1987,8 +1991,8 @@ kernel void kernel_top_k_rows_grouped_dual(
             args, top_k, score, blocks, extra, dst_i32, dst_mask, rows_of, sh_sg_count,
             g, i2, i3, (int) tiitg, tiisg, sgitg);
     } else {
-        const uint64_t ig = ((uint64_t) i3 * args.ne2 + i2) * args.n_grp1 + g;
-        device atomic_uint * rows_of = (device atomic_uint *) scratch + ig * (uint64_t) n_words_mask;
+        const uint64_t ig = ((uint64_t) i3 * (uint64_t) args.ne2 + (uint64_t) i2) * (uint64_t) args.n_grp1 + (uint64_t) g;
+        device atomic_uint * rows_of = (device atomic_uint *) scratch + ig * n_words_mask;
         top_k_rows_grouped_dual_impl<T, false>(
             args, top_k, score, blocks, extra, dst_i32, dst_mask, rows_of, sh_sg_count,
             g, i2, i3, (int) tiitg, tiisg, sgitg);

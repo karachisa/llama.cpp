@@ -2463,7 +2463,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
                 }
             }
         }
-        // Combined GET_ROWS + constant FILL on the same LIGHTNING_INDEXER node
+        // Combined GET_ROWS + constant FILL (and non-const varying weights on NAX) on LIGHTNING_INDEXER
+        test_cases.emplace_back(new test_lightning_indexer_fill(128, 4, 129, 3,  1, 1, type_K, 0, true));
+        test_cases.emplace_back(new test_lightning_indexer_fill(128, 4, 129, 33, 1, 1, type_K, 0, true));
         test_cases.emplace_back(new test_lightning_indexer_fill(128, 4, 129, 3,  1, 1, type_K, 1, true));
         test_cases.emplace_back(new test_lightning_indexer_fill(128, 4, 129, 33, 1, 1, type_K, 1, true));
     }
