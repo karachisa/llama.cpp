@@ -2731,6 +2731,142 @@ struct test_gdn_prologue : public test_case {
 };
 
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
+struct test_fill_concat_set_rows : public test_case {
+    const int64_t   ne_raw;
+    const int64_t   ne_pad;
+    const int64_t   n_tok;
+    const int64_t   n_kv;
+    const ggml_type dst_type;
+    const ggml_type idx_type;
+    const int       variant;
+    // variant:
+    //   0: positive Qwen4 shape (FILL(+0.0f) + CONCAT(dim=0) + RESHAPE[2D,1,T] + VIEW_2D[2D,T] + SET_ROWS)
+    //   1: positive direct (FILL(+0.0f) + CONCAT(dim=0) + SET_ROWS)
+    //   2: positive strided k_raw
+    //   3: negative fill_val = 1.0f
+    //   4: negative fill_val = -0.0f (0x80000000)
+    //   5: negative reversed concat(fill, k_raw)
+    //   6: negative concat(fill, fill)
+    //   7: negative concat dim = 1
+    //   8: negative external consumer on intermediate reshape
+    //   9: negative non-zero view_offs intermediate
+    //  10: negative multi-dim index broadcast (3D set_rows)
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FILL_CONCAT_SET_ROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        if (dst_type == GGML_TYPE_Q8_0) {
+            return 1e-4;
+        }
+        return 0.0;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(ne_raw, ne_pad, n_tok, n_kv, dst_type, idx_type, variant);
+    }
+
+    test_fill_concat_set_rows(int64_t ne_raw, int64_t ne_pad, int64_t n_tok, int64_t n_kv,
+            ggml_type dst_type, ggml_type idx_type, int variant = 0)
+        : ne_raw(ne_raw), ne_pad(ne_pad), n_tok(n_tok), n_kv(n_kv),
+          dst_type(dst_type), idx_type(idx_type), variant(variant) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_src_tok = (variant == 10) ? n_tok * 2 : n_tok;
+        ggml_tensor * k_raw;
+        if (variant == 2) {
+            ggml_tensor * k_buf = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne_raw + 64, n_src_tok);
+            k_raw = ggml_view_2d(ctx, k_buf, ne_raw, n_src_tok, k_buf->nb[1], 0);
+        } else {
+            k_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne_raw, n_src_tok);
+        }
+
+        float fill_val = 0.0f;
+        if (variant == 3) {
+            fill_val = 1.0f;
+        } else if (variant == 4) {
+            uint32_t neg_zero = 0x80000000u;
+            memcpy(&fill_val, &neg_zero, sizeof(fill_val));
+        }
+
+        ggml_tensor * fill;
+        ggml_tensor * cat;
+        if (variant == 7) {
+            fill = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne_raw, n_src_tok), fill_val);
+            cat  = ggml_concat(ctx, k_raw, fill, 1);
+        } else if (variant == 6) {
+            fill = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne_pad, n_src_tok), fill_val);
+            cat  = ggml_concat(ctx, fill, fill, 0);
+        } else if (variant == 5) {
+            fill = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne_pad, n_src_tok), fill_val);
+            cat  = ggml_concat(ctx, fill, k_raw, 0);
+        } else {
+            fill = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne_pad, n_src_tok), fill_val);
+            cat  = ggml_concat(ctx, k_raw, fill, 0);
+        }
+
+        const int64_t ne0 = cat->ne[0];
+        const int64_t ne1 = cat->ne[1];
+
+        ggml_tensor * packed = cat;
+        ggml_tensor * ext_keep = nullptr;
+        if (variant == 0 || variant == 8) {
+            ggml_tensor * r3 = ggml_reshape_3d(ctx, cat, ne0, 1, ne1);
+            packed = ggml_view_2d(ctx, r3, ne0, ne1, r3->nb[2], 0);
+            if (variant == 8) {
+                ext_keep = ggml_scale(ctx, r3, 1.0f);
+            }
+        } else if (variant == 9) {
+            ggml_tensor * r2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1 + 1);
+            ggml_tensor * cat_pad = ggml_concat(ctx, cat, ggml_view_2d(ctx, r2, ne0, 1, r2->nb[1], 0), 1);
+            packed = ggml_view_2d(ctx, cat_pad, ne0, ne1, cat_pad->nb[1], cat_pad->nb[1]);
+        }
+
+        ggml_tensor * set_out = nullptr;
+        if (variant == 10) {
+            ggml_tensor * src3 = ggml_reshape_3d(ctx, packed, ne0, n_tok, 2);
+            ggml_tensor * dst3 = ggml_new_tensor_3d(ctx, dst_type, ne0, n_kv, 2);
+            ggml_tensor * idxs = ggml_new_tensor_2d(ctx, idx_type, n_tok, 2);
+            ggml_set_name(dst3, "dst");
+            ggml_set_name(idxs, "row_idxs");
+            set_out = ggml_set_rows(ctx, dst3, src3, idxs);
+        } else {
+            ggml_tensor * dst  = ggml_new_tensor_2d(ctx, dst_type, ne0, n_kv);
+            ggml_tensor * idxs = ggml_new_tensor_1d(ctx, idx_type, ne1);
+            ggml_set_name(dst, "dst");
+            ggml_set_name(idxs, "row_idxs");
+            set_out = ggml_set_rows(ctx, dst, packed, idxs);
+        }
+
+        if (ext_keep) {
+            if (gf) {
+                ggml_build_forward_expand(gf, set_out);
+            }
+            ggml_set_name(ext_keep, "ext_keep");
+            return ext_keep;
+        }
+        ggml_set_name(set_out, "out");
+        return set_out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != NULL) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
+                init_set_rows_row_ids(t, n_kv);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
 
@@ -5666,6 +5802,28 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    // FILL(0.0f) + CONCAT(dim=0) + [RESHAPE/VIEW] + SET_ROWS (M3-C2a)
+    for (ggml_type dst_type : { GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        for (ggml_type idx_type : { GGML_TYPE_I64, GGML_TYPE_I32 }) {
+            test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 1, 16, dst_type, idx_type, 0));
+            test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 3, 16, dst_type, idx_type, 0));
+            test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 16, 32, dst_type, idx_type, 1));
+        }
+    }
+    test_cases.emplace_back(new test_fill_concat_set_rows(64, 32, 4, 16, GGML_TYPE_Q8_0, GGML_TYPE_I64, 2));
+    test_cases.emplace_back(new test_fill_concat_set_rows(50, 14, 4, 16, GGML_TYPE_F32,  GGML_TYPE_I32, 0));
+    test_cases.emplace_back(new test_fill_concat_set_rows(50, 14, 4, 16, GGML_TYPE_F16,  GGML_TYPE_I64, 0));
+    // Negative cases
+    test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 3, 16, GGML_TYPE_Q8_0, GGML_TYPE_I64, 3)); // fill 1.0f
+    test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 3, 16, GGML_TYPE_F32,  GGML_TYPE_I64, 4)); // fill -0.0f
+    test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 3, 16, GGML_TYPE_Q8_0, GGML_TYPE_I64, 5)); // reversed concat
+    test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 3, 16, GGML_TYPE_F32,  GGML_TYPE_I64, 6)); // concat(fill, fill)
+    test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 3, 16, GGML_TYPE_F32,  GGML_TYPE_I64, 7)); // dim=1
+    test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 3, 16, GGML_TYPE_Q8_0, GGML_TYPE_I64, 8)); // external consumer
+    test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 3, 16, GGML_TYPE_F32,  GGML_TYPE_I64, 9)); // non-zero view_offs
+    test_cases.emplace_back(new test_fill_concat_set_rows(128, 128, 2, 16, GGML_TYPE_F32,  GGML_TYPE_I64, 10)); // multi-dim idx
+    test_cases.emplace_back(new test_fill_concat_set_rows(50,  14,  3, 16, GGML_TYPE_Q8_0, GGML_TYPE_I64, 0)); // Q8_0 unaligned
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

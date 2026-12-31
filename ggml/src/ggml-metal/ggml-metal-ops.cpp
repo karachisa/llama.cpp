@@ -979,6 +979,73 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
     if (op->op == GGML_OP_FILL && ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_FILL_CONCAT_SET_ROWS) {
+            const ggml_tensor * concat   = ctx->node(idx + 1);
+            ggml_tensor       * set      = ctx->node(idx + 2);
+            const ggml_tensor * k_raw    = concat->src[0];
+            const ggml_tensor * row_idxs = set->src[1];
+
+            auto pipeline = ggml_metal_library_get_pipeline_fill_concat_set_rows(ctx->lib, row_idxs->type, set->type);
+            const int max_threads = pipeline.pipeline ? ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) : 0;
+
+            const int32_t blck   = (int32_t) ggml_blck_size(set->type);
+            const int32_t nk_raw = (int32_t) (k_raw->ne[0] / blck);
+            const int32_t nk_tot = (int32_t) (concat->ne[0] / blck);
+
+            int nth = 32;
+            while (nth < nk_tot && nth < max_threads) {
+                nth *= 2;
+            }
+            int nrptg = 1;
+            if (nth > nk_tot) {
+                nrptg = (nth + nk_tot - 1) / nk_tot;
+                nth   = nk_tot;
+                if (nrptg * nth > max_threads) {
+                    nrptg--;
+                }
+            }
+            nth = std::min(nth, nk_tot);
+
+            if (pipeline.pipeline && nth > 0 && nrptg > 0 && max_threads >= nth * nrptg) {
+                ctx->count_fusions(fusion);
+
+                for (int i = 1; i < n; ++i) {
+                    if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
+                        ggml_metal_op_concurrency_reset(ctx);
+                        break;
+                    }
+                }
+
+                ggml_metal_kargs_fill_concat_set_rows args = {
+                    /*.ne_raw =*/ (int32_t) k_raw->ne[0],
+                    /*.ne_tot =*/ (int32_t) concat->ne[0],
+                    /*.ne01   =*/ (int32_t) k_raw->ne[1],
+                    /*.nk_raw =*/ nk_raw,
+                    /*.nk_tot =*/ nk_tot,
+                    /*.nb01   =*/ k_raw->nb[1],
+                    /*.nb10   =*/ row_idxs->nb[0],
+                    /*.nb1    =*/ set->nb[1],
+                };
+
+                ggml_metal_encoder_t enc = ctx->enc;
+                ggml_metal_encoder_set_pipeline(enc, pipeline);
+                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(k_raw),    1);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(row_idxs), 2);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(set),      3);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne01 + nrptg - 1) / nrptg, 1, 1, nth, nrptg, 1);
+
+                if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+                    GGML_LOG_DEBUG("%s: fuse: FILL + CONCAT + SET_ROWS (%s, %s)\n", __func__,
+                            ggml_type_name(row_idxs->type), ggml_type_name(set->type));
+                }
+
+                return n;
+            }
+        }
         if (const ggml_tensor * li = ggml_metal_find_fused_lightning_indexer_fill(ctx, idx)) {
             ctx->deferred_indexer_fill[li] = op;
             return 1;

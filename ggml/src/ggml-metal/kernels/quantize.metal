@@ -812,3 +812,72 @@ typedef decltype(kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_t
 template [[host_name("kernel_set_rows_f32_i64_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_tq2_0>;
 template [[host_name("kernel_set_rows_f32_i32_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int32_t, QK_K, block_tq2_0, quantize_tq2_0>;
 
+template<typename TI>
+kernel void kernel_fill_concat_set_rows_q8_0(
+        constant ggml_metal_kargs_fill_concat_set_rows & args,
+        device const void * src0,
+        device const void * src1,
+        device       void * dst,
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        uint                tiitg[[thread_index_in_threadgroup]],
+        uint3               tptg [[threads_per_threadgroup]]) {
+    const int32_t i01 = tgpig.x * tptg.y + tiitg / tptg.x;
+    if (i01 >= args.ne01) {
+        return;
+    }
+
+    const TI i1 = ((const device TI *) ((const device char *) src1 + (uint64_t) i01 * args.nb10))[0];
+
+          device block_q8_0 * dst_row = (      device block_q8_0 *) ((      device char *) dst  + (uint64_t) i1  * args.nb1);
+    const device float      * src_row = (const device float      *) ((const device char *) src0 + (uint64_t) i01 * args.nb01);
+
+    for (int32_t ind = tiitg % tptg.x; ind < args.nk_tot; ind += tptg.x) {
+        if (ind < args.nk_raw) {
+            quantize_q8_0<float>(src_row + QK8_0 * ind, dst_row[ind]);
+        } else {
+            dst_row[ind].d = half(0);
+            for (int j = 0; j < QK8_0; ++j) {
+                dst_row[ind].qs[j] = 0;
+            }
+        }
+    }
+}
+
+template<typename TI, typename TD>
+kernel void kernel_fill_concat_set_rows_f(
+        constant ggml_metal_kargs_fill_concat_set_rows & args,
+        device const void * src0,
+        device const void * src1,
+        device       void * dst,
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        uint                tiitg[[thread_index_in_threadgroup]],
+        uint3               tptg [[threads_per_threadgroup]]) {
+    const int32_t i01 = tgpig.x * tptg.y + tiitg / tptg.x;
+    if (i01 >= args.ne01) {
+        return;
+    }
+
+    const TI i1 = ((const device TI *) ((const device char *) src1 + (uint64_t) i01 * args.nb10))[0];
+
+          device TD    * dst_row = (      device TD    *) ((      device char *) dst  + (uint64_t) i1  * args.nb1);
+    const device float * src_row = (const device float *) ((const device char *) src0 + (uint64_t) i01 * args.nb01);
+
+    for (int32_t ind = tiitg % tptg.x; ind < args.nk_tot; ind += tptg.x) {
+        dst_row[ind] = ind < args.nk_raw ? (TD) src_row[ind] : (TD) 0.0f;
+    }
+}
+
+typedef decltype(kernel_fill_concat_set_rows_q8_0<int64_t>) fill_concat_set_rows_q8_0_t;
+template [[host_name("kernel_fill_concat_set_rows_i64_q8_0")]] kernel fill_concat_set_rows_q8_0_t kernel_fill_concat_set_rows_q8_0<int64_t>;
+template [[host_name("kernel_fill_concat_set_rows_i32_q8_0")]] kernel fill_concat_set_rows_q8_0_t kernel_fill_concat_set_rows_q8_0<int32_t>;
+
+typedef decltype(kernel_fill_concat_set_rows_f<int64_t, float>) fill_concat_set_rows_f_t;
+template [[host_name("kernel_fill_concat_set_rows_i64_f32")]]  kernel fill_concat_set_rows_f_t kernel_fill_concat_set_rows_f<int64_t, float>;
+template [[host_name("kernel_fill_concat_set_rows_i32_f32")]]  kernel fill_concat_set_rows_f_t kernel_fill_concat_set_rows_f<int32_t, float>;
+template [[host_name("kernel_fill_concat_set_rows_i64_f16")]]  kernel fill_concat_set_rows_f_t kernel_fill_concat_set_rows_f<int64_t, half>;
+template [[host_name("kernel_fill_concat_set_rows_i32_f16")]]  kernel fill_concat_set_rows_f_t kernel_fill_concat_set_rows_f<int32_t, half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_fill_concat_set_rows_i64_bf16")]] kernel fill_concat_set_rows_f_t kernel_fill_concat_set_rows_f<int64_t, bfloat>;
+template [[host_name("kernel_fill_concat_set_rows_i32_bf16")]] kernel fill_concat_set_rows_f_t kernel_fill_concat_set_rows_f<int32_t, bfloat>;
+#endif
+

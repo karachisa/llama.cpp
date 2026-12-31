@@ -1663,6 +1663,17 @@ typedef struct {
 } ggml_metal_kargs_opt_step_sgd;
 
 typedef struct {
+    int32_t  ne_raw;
+    int32_t  ne_tot;
+    int32_t  ne01;
+    int32_t  nk_raw;
+    int32_t  nk_tot;
+    uint64_t nb01;
+    uint64_t nb10;
+    uint64_t nb1;
+} ggml_metal_kargs_fill_concat_set_rows;
+
+typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
 
