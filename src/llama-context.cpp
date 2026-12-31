@@ -2479,11 +2479,10 @@ int32_t llama_context::process_mtp_unroll(
     };
 
     if (!mctx_hyb->kpool_build_unroll(n_steps, n_seq, n_keep, ubatch)) {
-        // No GPU work has been submitted yet; cleanly revert KV/memory metadata and fall back if rollback succeeds.
-        if (!cleanup_applied()) {
-            return -3;
-        }
-        return -1;
+        // mctx_hyb->apply() has already mutated memory metadata; roll back and return fatal (-3)
+        // so callers never fall back to the non-unrolled loop after apply().
+        cleanup_applied();
+        return -3;
     }
 
     // Keep n_outputs == n_seq (1 output per sequence, matching n_outputs_max_per_seq).

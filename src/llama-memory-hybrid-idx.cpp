@@ -1140,16 +1140,15 @@ bool llama_memory_hybrid_idx_context::can_kpool_unroll(
         return false;
     }
 
-    const uint32_t n_seq_limit = std::min<uint32_t>(mem_idx->get_n_seq_max(), (uint32_t) LLAMA_MAX_SEQ);
+    const uint32_t n_seq_limit = std::min<uint32_t>(
+        std::min<uint32_t>(mem_idx->get_n_seq_max(), mem_attn->get_n_seq_max()),
+        (uint32_t) LLAMA_MAX_SEQ);
 
     // Verify independent non-shared sequence slots, valid seq_ids, and valid cell indices.
     for (uint32_t q = 0; q < n_seq; ++q) {
         const uint32_t si = smap.stream_idx(q);
         const llama_seq_id s_q = ubatch.seq_id[q * seq_len][0];
-        if (s_q < 0 || s_q >= (llama_seq_id) LLAMA_MAX_SEQ) {
-            return false;
-        }
-        if (!smap.unified && (uint32_t) s_q >= n_seq_limit) {
+        if (s_q < 0 || s_q >= (llama_seq_id) LLAMA_MAX_SEQ || (uint32_t) s_q >= n_seq_limit) {
             return false;
         }
         const uint32_t expected_strm = smap.unified ? 0u : mem_idx->get_stream(s_q);

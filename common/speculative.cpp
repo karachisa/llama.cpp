@@ -2695,13 +2695,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                     if (has_def) {
                         const auto & toks = deferred_toks[seq_id];
-                        if ((int32_t) toks.size() < n_keep_s || toks[n_keep_s - 1].pos + 1 != dp.pos0) {
+                        if ((int32_t) toks.size() < n_keep_s || (int64_t) toks[n_keep_s - 1].pos + 1 != (int64_t) dp.pos0) {
                             unroll_stats.fb_pos_gap++;
                             can_unroll = false;
                             break;
                         }
                         for (int32_t j = 1; j < n_keep_s; ++j) {
-                            if (toks[j].pos != toks[j - 1].pos + 1) {
+                            if ((int64_t) toks[j].pos != (int64_t) toks[j - 1].pos + 1) {
                                 unroll_stats.fb_pos_gap++;
                                 can_unroll = false;
                                 break;
