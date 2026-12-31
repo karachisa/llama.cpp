@@ -1083,6 +1083,138 @@ int main() {
             ok = ok && llama_process_mtp_unroll(nullptr, nullptr, nullptr, &uo) == -1;
         }
 
+        // 5e. Shared KV cells exceeding kpool_n_max() must NOT flip kpool_shared / kpool_reserve_stale().
+        {
+            synthetic_mtp_env env(/* unified */ true, /* has_recr_layer */ false, /* kv_size */ 16, /* n_seq_max */ 4);
+            const uint32_t kpool_max_before = env.mem->kpool_n_max();
+            ok = ok && kpool_max_before == 4u;
+            ok = ok && !env.mem->kpool_reserve_stale();
+            ok = ok && seed_sequence(env, vocab, 0, 0, 8);
+            env.mem->seq_cp(0, 1, -1, -1);
+
+            // 8 shared cells -> 2+2 = 4 pools before; +3 on seq0 and +4 on seq1 -> 2+3 = 5 pools > kpool_n_max (4).
+            llama_batch_ext batch(7, 0, 0, 4, env.mem.get(), 1000, 1);
+            for (int t = 0; t < 3; ++t) {
+                int32_t idx = batch.add_token(0);
+                batch.set_token_id(idx, 10 + t);
+                llama_pos p[4] = { 8 + t, 0, 0, 0 };
+                batch.set_token_pos(idx, p);
+                batch.set_output(idx, t == 0);
+            }
+            for (int t = 0; t < 4; ++t) {
+                int32_t idx = batch.add_token(1);
+                batch.set_token_id(idx, 20 + t);
+                llama_pos p[4] = { 8 + t, 0, 0, 0 };
+                batch.set_token_pos(idx, p);
+                batch.set_output(idx, t == 1);
+            }
+            llama_batch_allocr balloc(1, false);
+            ok = ok && balloc.init(batch, vocab, false);
+            auto mctx = env.mem->init_batch_mtp_unroll(balloc, 512);
+            ok = ok && !env.mem->kpool_reserve_stale();
+            ok = ok && env.mem->kpool_n_max() == kpool_max_before;
+            ok = ok && mctx != nullptr && mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS;
+            if (mctx && mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS) {
+                auto * mctx_hyb = dynamic_cast<llama_memory_hybrid_idx_context *>(mctx.get());
+                ok = ok && mctx_hyb != nullptr;
+                ok = ok && !mctx_hyb->can_kpool_unroll(3, std::vector<uint32_t>{ 0, 1 }, mctx_hyb->get_ubatch());
+            }
+        }
+
+        // 5f. Recurrent find_slot(!equal_seqs()): reject non-contiguous/non-monotonic spans and
+        //     preserve head/cells/tails atomically on failure; handle shared-cell split with tight n_seq_max.
+        {
+            synthetic_mtp_env env(/* unified */ true, /* has_recr_layer */ false, /* kv_size */ 64, /* n_seq_max */ 2);
+            auto * recr = env.mem->get_mem_recr();
+            ok = ok && recr != nullptr && recr->is_empty() && recr->size == 2;
+
+            // Helper to construct a minimal non-equal_seqs ubatch on stack buffers.
+            auto make_var_ubatch = [](
+                    std::vector<llama_pos> & pos_buf,
+                    std::vector<int32_t> & n_seq_id_buf,
+                    std::vector<llama_seq_id> & seq_val_buf,
+                    std::vector<llama_seq_id *> & seq_ptr_buf,
+                    const std::vector<std::pair<llama_seq_id, llama_pos>> & toks,
+                    uint32_t n_seqs_unq) {
+                const uint32_t nt = (uint32_t) toks.size();
+                pos_buf.resize(nt);
+                n_seq_id_buf.assign(nt, 1);
+                seq_val_buf.resize(nt);
+                seq_ptr_buf.resize(nt);
+                for (uint32_t i = 0; i < nt; ++i) {
+                    seq_val_buf[i] = toks[i].first;
+                    pos_buf[i]     = toks[i].second;
+                    seq_ptr_buf[i] = &seq_val_buf[i];
+                }
+                llama_ubatch ub = {};
+                ub.b_equal_seqs = 0;
+                ub.n_tokens     = nt;
+                ub.n_seq_tokens = 1;
+                ub.n_seqs       = nt;
+                ub.n_seqs_unq   = n_seqs_unq;
+                ub.pos          = pos_buf.data();
+                ub.n_seq_id     = n_seq_id_buf.data();
+                ub.seq_id       = seq_ptr_buf.data();
+                return ub;
+            };
+
+            std::vector<llama_pos> pos_buf;
+            std::vector<int32_t> n_seq_id_buf;
+            std::vector<llama_seq_id> seq_val_buf;
+            std::vector<llama_seq_id *> seq_ptr_buf;
+
+            // Interleaved (non-contiguous) tokens for seq 0 must be rejected.
+            {
+                auto ub = make_var_ubatch(pos_buf, n_seq_id_buf, seq_val_buf, seq_ptr_buf,
+                        { { 0, 0 }, { 1, 0 }, { 0, 1 } }, 2);
+                ok = ok && !recr->find_slot(ub);
+                ok = ok && recr->used == 0;
+            }
+            // Non-monotonic positions within seq 0 must be rejected.
+            {
+                auto ub = make_var_ubatch(pos_buf, n_seq_id_buf, seq_val_buf, seq_ptr_buf,
+                        { { 0, 2 }, { 0, 1 } }, 1);
+                ok = ok && !recr->find_slot(ub);
+                ok = ok && recr->used == 0;
+            }
+            // Atomic failure on s > 0: cell 0 has shared {0, 1, 2} (needs 2 empty cells to split),
+            // only 1 empty cell exists -> s=0 plans cell 2, s=1 fails -> head/cells/tails untouched!
+            {
+                synthetic_mtp_env env3(/* unified */ true, /* has_recr_layer */ false, /* kv_size */ 64, /* n_seq_max */ 3);
+                auto * r3 = env3.mem->get_mem_recr();
+                ok = ok && r3 != nullptr && r3->size == 3;
+                r3->cells[0].seq_id = { 0, 1, 2 };
+                r3->cells[0].pos    = 3;
+                r3->cells[0].src    = 0;
+                r3->cells[0].tail   = 0;
+                r3->cells[1].seq_id = { 99 };
+                r3->cells[1].pos    = 7;
+                r3->cells[1].src    = 1;
+                r3->cells[1].tail   = 0;
+                r3->cells[2].tail   = 0;
+                r3->head            = 1;
+                r3->used            = 2;
+
+                auto ub = make_var_ubatch(pos_buf, n_seq_id_buf, seq_val_buf, seq_ptr_buf,
+                        { { 0, 4 }, { 1, 4 }, { 1, 5 }, { 2, 4 } }, 3);
+                ok = ok && !r3->find_slot(ub);
+                ok = ok && r3->head == 1 && r3->used == 2;
+                ok = ok && r3->cells[0].seq_id == std::set<llama_seq_id>{ 0, 1, 2 };
+                ok = ok && r3->cells[0].tail == 0 && r3->cells[1].tail == 0 && r3->cells[2].tail == 0;
+                ok = ok && r3->cells[1].seq_id == std::set<llama_seq_id>{ 99 };
+                ok = ok && r3->cells[2].is_empty();
+
+                // Now free cell 1: shared {0, 1, 2} split into 3 distinct cells must succeed!
+                r3->cells[1].seq_id.clear();
+                r3->cells[1].pos = -1;
+                r3->cells[1].src = -1;
+                r3->used = 1;
+                ok = ok && r3->find_slot(ub);
+                ok = ok && r3->used == 3;
+                ok = ok && r3->seq_pos_max(0) == 4 && r3->seq_pos_max(1) == 5 && r3->seq_pos_max(2) == 4;
+            }
+        }
+
         check(ok, "negative_and_invalid_input_paths");
         printf("[%s] negative_and_invalid_input_paths\n", ok ? "PASS" : "FAIL");
     }

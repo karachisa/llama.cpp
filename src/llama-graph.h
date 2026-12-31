@@ -1016,6 +1016,9 @@ struct llm_graph_params {
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
+        // note: !ubatch.equal_seqs() is strictly unified (n_stream == 1), where graph topology is
+        //   seq_id-independent and set_input() re-reads ubatch->seq_id; if !equal_seqs() is ever extended
+        //   beyond n_stream == 1, seq_id_unq must also be checked here.
         if (can_reuse_ubatch && ubatch.equal_seqs()) {
             if (!ubatch.data) {
                 // if the old ubatch does not own it's data, then we cannot guarantee that it is still alive, and

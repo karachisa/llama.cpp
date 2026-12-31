@@ -146,13 +146,15 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch_mtp_unroll(llama_batch_allocr & balloc, uint32_t n_ubatch) {
     // Strictly scoped to unified KV cache + by-order k-pool indexer + empty recurrent component.
-    if (!mem_idx || get_kpool() == 0 || !get_kpool_by_order()) {
+    auto * mem_attn = get_mem_attn();
+    auto * mem_recr = get_mem_recr();
+    if (!mem_idx || !mem_attn || !mem_recr || get_kpool() == 0 || !get_kpool_by_order()) {
         return nullptr;
     }
-    if (get_mem_attn()->get_n_stream() != 1 || mem_idx->get_n_stream() != 1) {
+    if (mem_attn->get_n_stream() != 1 || mem_idx->get_n_stream() != 1) {
         return nullptr;
     }
-    if (!get_mem_recr()->is_empty()) {
+    if (!mem_recr->is_empty()) {
         return nullptr;
     }
     if (balloc.get_n_tokens() == 0 || balloc.get_n_tokens() > n_ubatch) {
@@ -169,16 +171,16 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch_mtp_unroll(llama_ba
         }
         ubatches.push_back(std::move(ubatch));
 
-        if (kpool_shared_update(ubatches)) {
-            break;
-        }
+        // Do not call kpool_shared_update(ubatches) here: MTP unrolling forbids shared KV cells
+        // (rejected by can_kpool_unroll()), and unshared cells can never exceed kpool_n_max().
+        // Skipping it keeps kpool_shared / kpool_stale untouched if the unroll is rejected.
 
-        if (!get_mem_recr()->prepare(ubatches)) {
+        if (!mem_recr->prepare(ubatches)) {
             LLAMA_LOG_ERROR("%s: failed to prepare recurrent metadata for unroll ubatch\n", __func__);
             return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
-        auto heads_attn = get_mem_attn()->prepare(ubatches);
+        auto heads_attn = mem_attn->prepare(ubatches);
         if (heads_attn.empty()) {
             LLAMA_LOG_ERROR("%s: failed to prepare attention ubatch for unroll\n", __func__);
             return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
@@ -1166,10 +1168,10 @@ bool llama_memory_hybrid_idx_context::can_kpool_unroll(
     if (!has_single_ubatch() || i_cur != 0) {
         return false;
     }
-    const uint32_t n_seq = (uint32_t) n_keep_seq.size();
-    if (n_steps < 2 || n_seq == 0) {
+    if (n_steps < 2 || n_keep_seq.empty() || n_keep_seq.size() > (size_t) UINT32_MAX) {
         return false;
     }
+    const uint32_t n_seq = (uint32_t) n_keep_seq.size();
 
     std::vector<uint32_t> seq_lens(n_seq, 0);
     std::vector<uint32_t> seq_offs(n_seq, 0);
@@ -1334,10 +1336,10 @@ bool llama_memory_hybrid_idx_context::kpool_build_unroll(
     if (!kpool_track() || !mem->get_kpool_by_order() || !has_single_ubatch() || i_cur != 0) {
         return false;
     }
-    const uint32_t n_seq = (uint32_t) n_keep_seq.size();
-    if (n_steps < 2 || n_seq == 0) {
+    if (n_steps < 2 || n_keep_seq.empty() || n_keep_seq.size() > (size_t) UINT32_MAX) {
         return false;
     }
+    const uint32_t n_seq = (uint32_t) n_keep_seq.size();
 
     std::vector<uint32_t> seq_lens(n_seq, 0);
     std::vector<uint32_t> seq_offs(n_seq, 0);
@@ -1387,6 +1389,12 @@ bool llama_memory_hybrid_idx_context::kpool_build_unroll(
     const uint32_t kv_size     = mem_idx->get_size();
     const uint32_t n_stream_kv = mem_idx->get_n_stream();
     const int64_t  n_cells     = (int64_t) kv_size * n_stream_kv;
+    if (kpool == 0 || n_cells <= 0) {
+        return false;
+    }
+    if (!all_equal && n_stream_kv != 1) {
+        return false;
+    }
 
     const auto & sinfo = sinfos_kpool[0];
     unroll_sinfo_map smap;

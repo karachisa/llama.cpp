@@ -2871,8 +2871,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         // ret == 1 (KV full) or ret == -1 (ineligible/unsupported before KV mutation): safe fallback.
                         if (ret == 1) {
                             unroll_stats.fb_kv_full++;
-                        } else if (!all_equal_keep) {
-                            unroll_stats.fb_unequal_n_keep++;
                         } else {
                             unroll_stats.fb_api_unsupported++;
                         }

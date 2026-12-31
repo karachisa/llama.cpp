@@ -568,8 +568,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         struct seq_span {
             llama_seq_id seq_id;
             llama_pos    last_pos;
-            uint32_t     n_tok;
         };
+        if (ubatch.n_tokens == 0) {
+            return false;
+        }
         std::vector<seq_span> spans;
         spans.reserve(ubatch.n_seqs_unq);
         std::array<int32_t, LLAMA_MAX_SEQ> seq_to_span;
@@ -589,10 +591,13 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             if (idx < 0) {
                 idx = (int32_t) spans.size();
                 seq_to_span[seq_id] = idx;
-                spans.push_back({ seq_id, ubatch.pos[i], 1u });
+                spans.push_back({ seq_id, ubatch.pos[i] });
             } else {
+                // Require contiguous per-sequence spans and non-decreasing positions.
+                if (idx != (int32_t) spans.size() - 1 || ubatch.pos[i] < spans[idx].last_pos) {
+                    return false;
+                }
                 spans[idx].last_pos = ubatch.pos[i];
-                spans[idx].n_tok++;
             }
         }
 
@@ -601,51 +606,85 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             return false;
         }
 
-        if (head > used + 2 * n_seqs_var) {
-            head = 0;
+        uint32_t search_head = head;
+        if (search_head > used + 2 * n_seqs_var) {
+            search_head = 0;
+        }
+
+        // Pre-plan slot assignments locally before mutating head, cells, or seq_meta so
+        // any failure leaves the recurrent metadata completely untouched.
+        struct slot_plan {
+            int32_t target_cell;
+            bool    alloc_new;
+        };
+        std::vector<slot_plan> plan(n_seqs_var, { -1, false });
+        std::vector<uint32_t> cell_seq_cnt(size);
+        for (uint32_t i = 0; i < size; ++i) {
+            cell_seq_cnt[i] = (uint32_t) cells[i].seq_id.size();
+        }
+
+        uint32_t scan_pos   = search_head < size ? search_head : 0;
+        uint32_t scan_count = 0;
+        auto next_free_cell = [&]() -> int32_t {
+            while (scan_count < size) {
+                const uint32_t c = scan_pos;
+                scan_pos += 1;
+                if (scan_pos >= size) {
+                    scan_pos -= size;
+                }
+                ++scan_count;
+                if (cells[c].is_empty()) {
+                    return (int32_t) c;
+                }
+            }
+            return -1;
+        };
+
+        for (uint32_t s = 0; s < n_seqs_var; ++s) {
+            const llama_seq_id seq_id = spans[s].seq_id;
+            const auto & seq_meta = cells[seq_id];
+            bool has_cell = false;
+            if (seq_meta.tail >= 0) {
+                if ((uint32_t) seq_meta.tail >= size || !cells[seq_meta.tail].has_seq_id(seq_id)) {
+                    return false;
+                }
+                if (cell_seq_cnt[seq_meta.tail] == 1) {
+                    has_cell = true;
+                }
+            }
+            if (has_cell) {
+                plan[s] = { seq_meta.tail, false };
+            } else {
+                const int32_t empty_c = next_free_cell();
+                if (empty_c < 0) {
+                    return false;
+                }
+                if (seq_meta.tail >= 0) {
+                    cell_seq_cnt[seq_meta.tail] -= 1;
+                }
+                plan[s] = { empty_c, true };
+            }
         }
 
         int32_t min_c = (int32_t) size - 1;
         int32_t max_c = 0;
 
-        uint32_t next_empty_cell = head;
-        for (uint32_t i = 0; i < size; ++i) {
-            if (next_empty_cell >= size) { next_empty_cell -= size; }
-            if (cells[next_empty_cell].is_empty()) { break; }
-            next_empty_cell += 1;
-        }
-
         for (uint32_t s = 0; s < n_seqs_var; ++s) {
             const llama_seq_id seq_id = spans[s].seq_id;
             auto & seq_meta = cells[seq_id];
-            bool has_cell = false;
-            if (seq_meta.tail >= 0) {
-                auto & cell = cells[seq_meta.tail];
-                GGML_ASSERT(cell.has_seq_id(seq_id));
-                if (cell.seq_id.size() == 1) { has_cell = true; }
-            }
-            if (!has_cell) {
-                if (!cells[next_empty_cell].is_empty()) {
-                    return false;
-                }
-                auto & empty_cell = cells[next_empty_cell];
+            if (plan[s].alloc_new) {
+                auto & empty_cell = cells[plan[s].target_cell];
+                GGML_ASSERT(empty_cell.is_empty());
                 if (seq_meta.tail >= 0) {
                     auto & orig_cell = cells[seq_meta.tail];
                     empty_cell.pos     = orig_cell.pos;
                     empty_cell.src     = orig_cell.src;
                     empty_cell.rs_pend = orig_cell.rs_pend;
                     orig_cell.seq_id.erase(seq_id);
-                    empty_cell.seq_id.insert(seq_id);
                     GGML_ASSERT(!orig_cell.is_empty());
                 }
-                seq_meta.tail = (int32_t) next_empty_cell;
-                if (s + 1 < n_seqs_var) {
-                    for (uint32_t j = 0; j < size; ++j) {
-                        next_empty_cell += 1;
-                        if (next_empty_cell >= size) { next_empty_cell -= size; }
-                        if (cells[next_empty_cell].is_empty()) { break; }
-                    }
-                }
+                empty_cell.seq_id.insert(seq_id);
+                seq_meta.tail = plan[s].target_cell;
             }
             if (min_c > seq_meta.tail) { min_c = seq_meta.tail; }
             if (max_c < seq_meta.tail) { max_c = seq_meta.tail; }

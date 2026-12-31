@@ -241,7 +241,7 @@ public:
                 const std::vector<uint32_t> & seq_lens_in,
                 uint32_t n_stream_kv,
                 unroll_sinfo_map & out) {
-            if (seq_lens_in.empty() || n_stream_kv == 0 ||
+            if (seq_lens_in.empty() || seq_lens_in.size() > (size_t) UINT32_MAX || n_stream_kv == 0 ||
                 sinfo.empty() || sinfo.idxs.size() != sinfo.strm.size()) {
                 return false;
             }
