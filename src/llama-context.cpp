@@ -2283,32 +2283,61 @@ int32_t llama_context::process_mtp_unroll(
     if (!supports_state_row()) {
         return -1;
     }
-    if (params.n_steps < 2 || params.n_steps > LLAMA_MTP_UNROLL_MAX_STEPS || params.n_seq < 1 || params.n_keep < 0) {
+    if (params.n_steps < 2 || params.n_steps > LLAMA_MTP_UNROLL_MAX_STEPS || params.n_seq < 1) {
         return -1;
     }
 
     const uint64_t n_steps_u64 = (uint64_t) params.n_steps;
     const uint64_t n_seq_u64   = (uint64_t) params.n_seq;
-    const uint64_t n_keep_u64  = (uint64_t) params.n_keep;
 
-    if (n_seq_u64 > (uint64_t) cparams.n_seq_max) {
+    if (n_seq_u64 > (uint64_t) cparams.n_seq_max || n_seq_u64 > (uint64_t) LLAMA_MAX_SEQ) {
         return -1;
     }
-    if (n_keep_u64 > (uint64_t) std::numeric_limits<int32_t>::max() - n_steps_u64) {
-        return -1;
+
+    const uint32_t n_steps = (uint32_t) n_steps_u64;
+    const uint32_t n_seq   = (uint32_t) n_seq_u64;
+
+    std::vector<uint32_t> n_keep_seq(n_seq, 0);
+    if (params.n_keep_per_seq != nullptr) {
+        for (uint32_t q = 0; q < n_seq; ++q) {
+            if (params.n_keep_per_seq[q] < 0) {
+                return -1;
+            }
+            n_keep_seq[q] = (uint32_t) params.n_keep_per_seq[q];
+        }
+    } else {
+        if (params.n_keep < 0) {
+            return -1;
+        }
+        std::fill(n_keep_seq.begin(), n_keep_seq.end(), (uint32_t) params.n_keep);
     }
-    const uint64_t seq_len_u64 = n_keep_u64 + n_steps_u64;
-    if (seq_len_u64 > (uint64_t) UINT32_MAX) {
-        return -1;
+
+    std::vector<uint32_t> seq_lens(n_seq, 0);
+    std::vector<uint32_t> seq_offs(n_seq, 0);
+    uint64_t n_step0_tok_u64 = 0;
+    uint64_t n_expected_u64  = 0;
+    bool equal_keep = true;
+
+    for (uint32_t q = 0; q < n_seq; ++q) {
+        const uint64_t nk_q = (uint64_t) n_keep_seq[q];
+        if (nk_q > (uint64_t) std::numeric_limits<int32_t>::max() - n_steps_u64) {
+            return -1;
+        }
+        const uint64_t sl_q = nk_q + n_steps_u64;
+        const uint64_t s0_q = nk_q + 1;
+        if (sl_q > (uint64_t) UINT32_MAX ||
+            n_step0_tok_u64 > (uint64_t) std::numeric_limits<int32_t>::max() - s0_q ||
+            n_expected_u64  > (uint64_t) std::numeric_limits<int32_t>::max() - sl_q) {
+            return -1;
+        }
+        if (q > 0 && n_keep_seq[q] != n_keep_seq[0]) {
+            equal_keep = false;
+        }
+        seq_offs[q] = (uint32_t) n_expected_u64;
+        seq_lens[q] = (uint32_t) sl_q;
+        n_step0_tok_u64 += s0_q;
+        n_expected_u64  += sl_q;
     }
-    if (n_keep_u64 + 1 > (uint64_t) std::numeric_limits<int32_t>::max() / n_seq_u64) {
-        return -1;
-    }
-    const uint64_t n_step0_tok_u64 = n_seq_u64 * (n_keep_u64 + 1);
-    if (seq_len_u64 > (uint64_t) std::numeric_limits<int32_t>::max() / n_seq_u64) {
-        return -1;
-    }
-    const uint64_t n_expected_u64 = n_seq_u64 * seq_len_u64;
 
     if (params.n_step0_tok < 0 || (uint64_t) params.n_step0_tok != n_step0_tok_u64) {
         return -1;
@@ -2320,10 +2349,6 @@ int32_t llama_context::process_mtp_unroll(
         return -1;
     }
 
-    const uint32_t n_steps     = (uint32_t) n_steps_u64;
-    const uint32_t n_seq       = (uint32_t) n_seq_u64;
-    const uint32_t n_keep      = (uint32_t) n_keep_u64;
-    const uint32_t seq_len     = (uint32_t) seq_len_u64;
     const uint32_t n_step0_tok = (uint32_t) n_step0_tok_u64;
     const uint32_t n_expected  = (uint32_t) n_expected_u64;
 
@@ -2333,12 +2358,28 @@ int32_t llama_context::process_mtp_unroll(
         return -1;
     }
 
+    auto * mem_hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (!equal_keep) {
+        if (mem_hyb_idx == nullptr ||
+            mem_hyb_idx->get_mem_attn() == nullptr ||
+            mem_hyb_idx->get_mem_idx()  == nullptr ||
+            mem_hyb_idx->get_mem_recr() == nullptr ||
+            mem_hyb_idx->get_mem_attn()->get_n_stream() != 1 ||
+            mem_hyb_idx->get_mem_idx()->get_n_stream()  != 1 ||
+            !mem_hyb_idx->get_mem_recr()->is_empty()) {
+            return -1;
+        }
+    }
+
     // Validate exact token layout, single seq_id per token, dev state rows bounds, contiguous positions,
     // and output=true ONLY on each sequence's seed token.
     std::vector<llama_seq_id> expected_seqs(n_seq, -1);
     for (uint32_t q = 0; q < n_seq; ++q) {
-        for (uint32_t t = 0; t < seq_len; ++t) {
-            const auto & tok = batch_inp.tokens[(size_t) q * seq_len + t];
+        const uint32_t off_q  = seq_offs[q];
+        const uint32_t len_q  = seq_lens[q];
+        const uint32_t keep_q = n_keep_seq[q];
+        for (uint32_t t = 0; t < len_q; ++t) {
+            const auto & tok = batch_inp.tokens[(size_t) off_q + t];
             if (tok.id == LLAMA_TOKEN_NULL || tok.embd_row >= 0 ||
                 tok.state_row < 0 || tok.state_row >= h_nextn_src->ne[1]) {
                 return -1;
@@ -2361,12 +2402,12 @@ int32_t llama_context::process_mtp_unroll(
                 if (seq_id != expected_seqs[q]) {
                     return -1;
                 }
-                const auto & prev = batch_inp.tokens[(size_t) q * seq_len + t - 1];
+                const auto & prev = batch_inp.tokens[(size_t) off_q + t - 1];
                 if (prev.pos[0] == std::numeric_limits<llama_pos>::max() || tok.pos[0] != prev.pos[0] + 1) {
                     return -1;
                 }
             }
-            const bool want_out = (t == n_keep);
+            const bool want_out = (t == keep_q);
             if (tok.output != want_out) {
                 return -1;
             }
@@ -2387,9 +2428,11 @@ int32_t llama_context::process_mtp_unroll(
 
     llama_memory_context_ptr mctx;
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, false);
+        mctx = equal_keep
+            ? memory->init_batch(*balloc, cparams.n_ubatch, false)
+            : mem_hyb_idx->init_batch_mtp_unroll(*balloc, cparams.n_ubatch);
         if (!mctx) {
-            return -2;
+            return equal_keep ? -2 : -1;
         }
         switch (mctx->get_status()) {
             case LLAMA_MEMORY_STATUS_SUCCESS:
@@ -2418,13 +2461,13 @@ int32_t llama_context::process_mtp_unroll(
     }
 
     const auto & ubatch = mctx_hyb->get_ubatch();
-    if (!mctx_hyb->can_kpool_unroll(n_steps, n_seq, n_keep, ubatch)) {
+    if (!mctx_hyb->can_kpool_unroll(n_steps, n_keep_seq, ubatch)) {
         return -1;
     }
 
     // Verify ubatch sequence order matches caller's sequence order (so tok_ids[step*n_seq + q] matches).
     for (uint32_t q = 0; q < n_seq; ++q) {
-        if (ubatch.seq_id[q * seq_len][0] != expected_seqs[q]) {
+        if (ubatch.seq_id[seq_offs[q]][0] != expected_seqs[q]) {
             return -1;
         }
     }
@@ -2478,7 +2521,7 @@ int32_t llama_context::process_mtp_unroll(
         return ok;
     };
 
-    if (!mctx_hyb->kpool_build_unroll(n_steps, n_seq, n_keep, ubatch)) {
+    if (!mctx_hyb->kpool_build_unroll(n_steps, n_keep_seq, ubatch)) {
         // mctx_hyb->apply() has already mutated memory metadata; roll back and return fatal (-3)
         // so callers never fall back to the non-unrolled loop after apply().
         cleanup_applied();
@@ -2493,7 +2536,7 @@ int32_t llama_context::process_mtp_unroll(
     auto * gf  = res->get_gf();
 
     auto gparams = graph_params(res, ubatch, mctx_hyb, LLM_GRAPH_TYPE_DECODER_MTP);
-    gparams.mtp_unroll = { n_steps, n_seq, n_keep, n_step0_tok };
+    gparams.mtp_unroll = { n_steps, n_seq, equal_keep ? n_keep_seq[0] : 0u, n_step0_tok, n_keep_seq };
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         n_reused++;

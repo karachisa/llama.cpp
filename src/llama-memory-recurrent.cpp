@@ -560,6 +560,167 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
 }
 
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+    if (!ubatch.equal_seqs()) {
+        // Only an empty recurrent component (no recurrent layers, e.g. MTP draft context)
+        // can track per-sequence position metadata for variable-length ubatches.
+        GGML_ASSERT(is_empty());
+
+        struct seq_span {
+            llama_seq_id seq_id;
+            llama_pos    last_pos;
+            uint32_t     n_tok;
+        };
+        std::vector<seq_span> spans;
+        spans.reserve(ubatch.n_seqs_unq);
+        std::array<int32_t, LLAMA_MAX_SEQ> seq_to_span;
+        seq_to_span.fill(-1);
+
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            if (ubatch.n_seq_id[i] != 1) {
+                return false;
+            }
+            const llama_seq_id seq_id = ubatch.seq_id[i][0];
+            if (seq_id < 0 || (uint32_t) seq_id >= size || seq_id >= LLAMA_MAX_SEQ) {
+                LLAMA_LOG_ERROR("%s: seq_id=%d >= n_seq_max=%u Try using a bigger --parallel value\n",
+                        __func__, seq_id, n_seq_max);
+                return false;
+            }
+            int32_t idx = seq_to_span[seq_id];
+            if (idx < 0) {
+                idx = (int32_t) spans.size();
+                seq_to_span[seq_id] = idx;
+                spans.push_back({ seq_id, ubatch.pos[i], 1u });
+            } else {
+                spans[idx].last_pos = ubatch.pos[i];
+                spans[idx].n_tok++;
+            }
+        }
+
+        const uint32_t n_seqs_var = (uint32_t) spans.size();
+        if (n_seqs_var == 0 || n_seqs_var > size) {
+            return false;
+        }
+
+        if (head > used + 2 * n_seqs_var) {
+            head = 0;
+        }
+
+        int32_t min_c = (int32_t) size - 1;
+        int32_t max_c = 0;
+
+        uint32_t next_empty_cell = head;
+        for (uint32_t i = 0; i < size; ++i) {
+            if (next_empty_cell >= size) { next_empty_cell -= size; }
+            if (cells[next_empty_cell].is_empty()) { break; }
+            next_empty_cell += 1;
+        }
+
+        for (uint32_t s = 0; s < n_seqs_var; ++s) {
+            const llama_seq_id seq_id = spans[s].seq_id;
+            auto & seq_meta = cells[seq_id];
+            bool has_cell = false;
+            if (seq_meta.tail >= 0) {
+                auto & cell = cells[seq_meta.tail];
+                GGML_ASSERT(cell.has_seq_id(seq_id));
+                if (cell.seq_id.size() == 1) { has_cell = true; }
+            }
+            if (!has_cell) {
+                if (!cells[next_empty_cell].is_empty()) {
+                    return false;
+                }
+                auto & empty_cell = cells[next_empty_cell];
+                if (seq_meta.tail >= 0) {
+                    auto & orig_cell = cells[seq_meta.tail];
+                    empty_cell.pos     = orig_cell.pos;
+                    empty_cell.src     = orig_cell.src;
+                    empty_cell.rs_pend = orig_cell.rs_pend;
+                    orig_cell.seq_id.erase(seq_id);
+                    empty_cell.seq_id.insert(seq_id);
+                    GGML_ASSERT(!orig_cell.is_empty());
+                }
+                seq_meta.tail = (int32_t) next_empty_cell;
+                if (s + 1 < n_seqs_var) {
+                    for (uint32_t j = 0; j < size; ++j) {
+                        next_empty_cell += 1;
+                        if (next_empty_cell >= size) { next_empty_cell -= size; }
+                        if (cells[next_empty_cell].is_empty()) { break; }
+                    }
+                }
+            }
+            if (min_c > seq_meta.tail) { min_c = seq_meta.tail; }
+            if (max_c < seq_meta.tail) { max_c = seq_meta.tail; }
+        }
+
+        for (uint32_t s = 0; s < n_seqs_var; ++s) {
+            const int32_t dst_id = (int32_t) s + min_c;
+            const int32_t src_id = cells[spans[s].seq_id].tail;
+            if (dst_id != src_id) {
+                auto & dst_cell = cells[dst_id];
+                auto & src_cell = cells[src_id];
+
+                std::swap(dst_cell.pos,     src_cell.pos);
+                std::swap(dst_cell.src,     src_cell.src);
+                std::swap(dst_cell.rs_max,  src_cell.rs_max);
+                std::swap(dst_cell.rs_pend, src_cell.rs_pend);
+                std::swap(dst_cell.seq_id,  src_cell.seq_id);
+
+                for (uint32_t j = 0; j < size; ++j) {
+                    int32_t & tail = cells[j].tail;
+                    if (tail == src_id) {
+                        tail = dst_id;
+                    } else if (tail == dst_id) {
+                        tail = src_id;
+                    }
+                }
+            }
+        }
+
+        for (uint32_t s = 0; s < n_seqs_var; ++s) {
+            const int32_t cell_id = (int32_t) s + min_c;
+            auto & cell = cells[cell_id];
+            cell.pos     = spans[s].last_pos;
+            cell.rs_max  = 0;
+            cell.rs_rep  = 0;
+            cell.rs_pend = 0;
+            cell.seq_id.clear();
+            cell.seq_id.insert(spans[s].seq_id);
+            cells[spans[s].seq_id].tail = cell_id;
+        }
+
+        {
+            std::vector<int32_t> refcounts(size, 0);
+            for (size_t i = 0; i < size; ++i) {
+                const int32_t src = cells[i].src;
+                if (src >= 0) {
+                    refcounts[src] += 1;
+                }
+            }
+            rs_z = -1;
+            for (int i = min_c; i <= max_c; ++i) {
+                if (refcounts[i] == 0) {
+                    rs_z = i;
+                    break;
+                }
+            }
+            for (int i = min_c; i <= max_c; ++i) {
+                if (cells[i].src < 0) {
+                    GGML_ASSERT(rs_z >= 0);
+                    cells[i].src0 = rs_z;
+                } else {
+                    cells[i].src0 = cells[i].src;
+                }
+                cells[i].src = i;
+            }
+        }
+
+        head = (uint32_t) min_c;
+        n    = (uint32_t) (max_c - min_c + 1);
+        used = (uint32_t) std::count_if(cells.begin(), cells.end(),
+            [](const mem_cell & cell) { return !cell.is_empty(); });
+
+        return n >= n_seqs_var;
+    }
+
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
 

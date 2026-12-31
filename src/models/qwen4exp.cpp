@@ -991,8 +991,9 @@ public:
         n_pool(n_pool),
         n_kv(n_kv),
         kpool(kpool),
+        n_stream(mctx_hyb->get_n_stream()),
         has_h_rows(has_h_rows),
-        n_ubatch_tokens(cfg.n_seq * (cfg.n_keep + cfg.n_steps)) {
+        n_ubatch_tokens(cfg.total_tokens()) {
         steps.resize(cfg.n_steps);
     }
 
@@ -1001,23 +1002,29 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         GGML_ASSERT(mctx_hyb != nullptr && ubatch != nullptr);
         GGML_ASSERT(ubatch->token != nullptr);
-        GGML_ASSERT(ubatch->equal_seqs());
-        GGML_ASSERT(ubatch->n_seqs == cfg.n_seq);
-        const uint32_t seq_len = cfg.n_keep + cfg.n_steps;
-        GGML_ASSERT(ubatch->n_seq_tokens == seq_len);
+        GGML_ASSERT(ubatch->n_seqs_unq == cfg.n_seq);
         GGML_ASSERT(ubatch->n_tokens == n_ubatch_tokens);
+        if (cfg.equal_keep()) {
+            GGML_ASSERT(ubatch->equal_seqs());
+            GGML_ASSERT(ubatch->n_seqs == cfg.n_seq);
+            GGML_ASSERT(ubatch->n_seq_tokens == cfg.n_keep + cfg.n_steps);
+        }
 
-        // Step-0 token ids (catchup + seed per sequence).
+        // Step-0 token ids (packed contiguous per-sequence catchup + seed tokens).
         {
             GGML_ASSERT(ggml_backend_buffer_is_host(tokens->buffer));
             GGML_ASSERT(tokens->ne[0] == (int64_t) cfg.n_step0_tok);
             llama_token * dst = (llama_token *) tokens->data;
-            const uint32_t stride = cfg.n_keep + 1;
+            uint32_t dst_i = 0;
+            uint32_t u_off = 0;
             for (uint32_t q = 0; q < cfg.n_seq; ++q) {
-                for (uint32_t j = 0; j < stride; ++j) {
-                    dst[q * stride + j] = ubatch->token[q * seq_len + j];
+                const uint32_t n_s0 = cfg.seq_keep(q) + 1;
+                for (uint32_t j = 0; j < n_s0; ++j) {
+                    dst[dst_i++] = ubatch->token[u_off + j];
                 }
+                u_off += cfg.seq_len(q);
             }
+            GGML_ASSERT(dst_i == cfg.n_step0_tok && u_off == n_ubatch_tokens);
         }
 
         // Step-0 device hidden state row indices.
@@ -1026,23 +1033,30 @@ public:
             GGML_ASSERT(h_rows->ne[0] == (int64_t) cfg.n_step0_tok);
             GGML_ASSERT(ubatch->data != nullptr && ubatch->data->embd_state_row.size() == (size_t) ubatch->n_tokens);
             int32_t * dst = (int32_t *) h_rows->data;
-            const uint32_t stride = cfg.n_keep + 1;
+            uint32_t dst_i = 0;
+            uint32_t u_off = 0;
             for (uint32_t q = 0; q < cfg.n_seq; ++q) {
-                for (uint32_t j = 0; j < stride; ++j) {
-                    dst[q * stride + j] = ubatch->data->embd_state_row[q * seq_len + j];
+                const uint32_t n_s0 = cfg.seq_keep(q) + 1;
+                for (uint32_t j = 0; j < n_s0; ++j) {
+                    dst[dst_i++] = ubatch->data->embd_state_row[u_off + j];
                 }
+                u_off += cfg.seq_len(q);
             }
+            GGML_ASSERT(dst_i == cfg.n_step0_tok && u_off == n_ubatch_tokens);
         }
 
-        // Step-0 output rows select each sequence's seed token.
+        // Step-0 output rows select the LAST token (seed token) of each sequence in step 0.
         {
             GGML_ASSERT(ggml_backend_buffer_is_host(out_ids->buffer));
             GGML_ASSERT(out_ids->ne[0] == (int64_t) cfg.n_seq);
             int32_t * dst = (int32_t *) out_ids->data;
-            const uint32_t stride = cfg.n_keep + 1;
+            uint32_t step0_off = 0;
             for (uint32_t q = 0; q < cfg.n_seq; ++q) {
-                dst[q] = (int32_t) (q * stride + cfg.n_keep);
+                const uint32_t keep_q = cfg.seq_keep(q);
+                dst[q] = (int32_t) (step0_off + keep_q);
+                step0_off += keep_q + 1;
             }
+            GGML_ASSERT(step0_off == cfg.n_step0_tok);
         }
 
         // Per-step pos, attn indices, and k-pool tensors.
@@ -1051,20 +1065,27 @@ public:
             GGML_ASSERT(ggml_backend_buffer_is_host(st.pos->buffer));
             int32_t * pdata = (int32_t *) st.pos->data;
             if (s == 0) {
-                const uint32_t stride = cfg.n_keep + 1;
                 for (uint32_t d = 0; d < n_pos_per_embd; ++d) {
+                    uint32_t dst_i = 0;
+                    uint32_t u_off = 0;
                     for (uint32_t q = 0; q < cfg.n_seq; ++q) {
-                        for (uint32_t j = 0; j < stride; ++j) {
-                            pdata[d * cfg.n_step0_tok + q * stride + j] = ubatch->pos[d * ubatch->n_tokens + q * seq_len + j];
+                        const uint32_t n_s0 = cfg.seq_keep(q) + 1;
+                        for (uint32_t j = 0; j < n_s0; ++j) {
+                            pdata[d * cfg.n_step0_tok + dst_i++] = ubatch->pos[d * ubatch->n_tokens + u_off + j];
                         }
+                        u_off += cfg.seq_len(q);
                     }
+                    GGML_ASSERT(dst_i == cfg.n_step0_tok && u_off == n_ubatch_tokens);
                 }
             } else {
-                const uint32_t t = cfg.n_keep + s;
                 for (uint32_t d = 0; d < n_pos_per_embd; ++d) {
+                    uint32_t u_off = 0;
                     for (uint32_t q = 0; q < cfg.n_seq; ++q) {
-                        pdata[d * cfg.n_seq + q] = ubatch->pos[d * ubatch->n_tokens + q * seq_len + t];
+                        const uint32_t t = cfg.seq_keep(q) + s;
+                        pdata[d * cfg.n_seq + q] = ubatch->pos[d * ubatch->n_tokens + u_off + t];
+                        u_off += cfg.seq_len(q);
                     }
+                    GGML_ASSERT(u_off == n_ubatch_tokens);
                 }
             }
 
@@ -1090,7 +1111,7 @@ public:
             return false;
         }
         const auto * m = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
-        if (m->get_idx() == nullptr) {
+        if (m->get_idx() == nullptr || m->get_n_stream() != n_stream) {
             return false;
         }
         const bool p_has_rows = params.ubatch.data && !params.ubatch.data->embd_state_row.empty();
@@ -1120,6 +1141,7 @@ public:
     const uint32_t n_pool          = 0;
     const uint32_t n_kv            = 0;
     const uint32_t kpool           = 0;
+    const uint32_t n_stream        = 0;
     const bool     has_h_rows      = false;
     const uint32_t n_ubatch_tokens = 0;
 

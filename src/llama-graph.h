@@ -889,18 +889,56 @@ class llm_graph_result;
 struct llm_mtp_unroll_cfg {
     uint32_t n_steps     = 0; // K >= 2 when enabled, 0 when disabled
     uint32_t n_seq       = 0; // active drafting sequences
-    uint32_t n_keep      = 0; // deferred catch-up tokens per sequence (>= 0)
-    uint32_t n_step0_tok = 0; // n_seq * (n_keep + 1)
+    uint32_t n_keep      = 0; // uniform deferred catch-up tokens when equal_keep(), else 0
+    uint32_t n_step0_tok = 0; // sum_q (n_keep_seq[q] + 1)
+    std::vector<uint32_t> n_keep_seq; // [n_seq] per-sequence catch-up counts
 
     bool enabled() const {
         return n_steps >= 2;
+    }
+
+    bool equal_keep() const {
+        if (n_keep_seq.size() <= 1) {
+            return true;
+        }
+        for (size_t q = 1; q < n_keep_seq.size(); ++q) {
+            if (n_keep_seq[q] != n_keep_seq[0]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    uint32_t seq_keep(uint32_t q) const {
+        return n_keep_seq.empty() ? n_keep : n_keep_seq[q];
+    }
+
+    uint32_t seq_len(uint32_t q) const {
+        return seq_keep(q) + n_steps;
+    }
+
+    uint32_t seq_off(uint32_t q) const {
+        uint32_t off = 0;
+        for (uint32_t p = 0; p < q; ++p) {
+            off += seq_keep(p) + n_steps;
+        }
+        return off;
+    }
+
+    uint32_t total_tokens() const {
+        uint32_t tot = 0;
+        for (uint32_t q = 0; q < n_seq; ++q) {
+            tot += seq_keep(q) + n_steps;
+        }
+        return tot;
     }
 
     bool operator==(const llm_mtp_unroll_cfg & other) const {
         return n_steps     == other.n_steps &&
                n_seq       == other.n_seq &&
                n_keep      == other.n_keep &&
-               n_step0_tok == other.n_step0_tok;
+               n_step0_tok == other.n_step0_tok &&
+               n_keep_seq  == other.n_keep_seq;
     }
 
     bool operator!=(const llm_mtp_unroll_cfg & other) const {

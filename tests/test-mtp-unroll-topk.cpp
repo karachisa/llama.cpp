@@ -216,7 +216,7 @@ int main() {
     // 6. Verify llama_process_mtp_unroll rejects null/invalid params cleanly with -1.
     {
         llama_token tok = LLAMA_TOKEN_NULL;
-        llama_mtp_unroll_params up = { LLAMA_MTP_UNROLL_MAX_STEPS + 1, 1, 0, 1 };
+        llama_mtp_unroll_params up = { LLAMA_MTP_UNROLL_MAX_STEPS + 1, 1, 0, 1, nullptr };
         llama_mtp_unroll_out uo = { &tok };
         const bool ok_null =
             llama_process_mtp_unroll(nullptr, nullptr, nullptr, nullptr) == -1 &&

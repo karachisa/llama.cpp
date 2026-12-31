@@ -1131,10 +1131,11 @@ extern "C" {
     #define LLAMA_MTP_UNROLL_MAX_STEPS 8
 
     struct llama_mtp_unroll_params {
-        int32_t n_steps;     // number of draft steps K to unroll (2 <= n_steps <= LLAMA_MTP_UNROLL_MAX_STEPS)
-        int32_t n_seq;       // number of active drafting sequences (>= 1)
-        int32_t n_keep;      // identical deferred catch-up tokens per sequence (>= 0)
-        int32_t n_step0_tok; // n_seq * (n_keep + 1)
+        int32_t n_steps;              // number of draft steps K to unroll (2 <= n_steps <= LLAMA_MTP_UNROLL_MAX_STEPS)
+        int32_t n_seq;                // number of active drafting sequences (>= 1)
+        int32_t n_keep;               // uniform deferred catch-up tokens per sequence (>= 0) when n_keep_per_seq == NULL
+        int32_t n_step0_tok;          // total step-0 tokens: sum_q (n_keep[q] + 1)
+        const int32_t * n_keep_per_seq; // optional [n_seq] per-sequence catch-up counts (>= 0); NULL uses uniform n_keep
     };
 
     struct llama_mtp_unroll_out {
@@ -1142,9 +1143,10 @@ extern "C" {
     };
 
     // Unrolled greedy multi-step MTP drafting for qwen4exp (1 NextN layer).
-    // batch must contain n_seq equal-length sequences laid out as:
-    //   [catchup(n_keep), seed(pos0), dummy(pos0+1)..dummy(pos0+K-1)] per sequence,
+    // batch must contain n_seq contiguous sequences laid out as:
+    //   [catchup(n_keep[q]), seed(pos0), dummy(pos0+1)..dummy(pos0+K-1)] for each sequence q,
     //   with output=true ONLY on each sequence's seed token.
+    // Variable per-sequence n_keep[q] (via n_keep_per_seq != NULL) requires a unified KV cache (n_stream == 1).
     // Returns:
     //    0: success (tok_ids filled and backend synchronized)
     //    1: KV cache full (before memory mutation; retryable)

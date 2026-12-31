@@ -2053,6 +2053,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         uint64_t hits               = 0;
         uint64_t hits_1seq          = 0;
         uint64_t hits_multi_seq     = 0;
+        uint64_t hits_var_keep      = 0;
         uint64_t steps_total        = 0;
         uint64_t fb_disabled        = 0;
         uint64_t fb_mem_shared      = 0;
@@ -2173,11 +2174,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     ~common_speculative_impl_draft_mtp() override {
         if (mtp_unroll_stats) {
-            SPC_ERR("mtp_unroll stats: calls=%llu hits=%llu hits1=%llu hitsN=%llu steps=%llu | fb: disabled=%llu mem_shared=%llu chain=%llu no_dev=%llu p_min=%llu prob=%llu catchup_only=%llu lt2=%llu uneq_keep=%llu uneq_steps=%llu pos_gap=%llu batch=%llu kv_full=%llu api=%llu\n",
+            SPC_ERR("mtp_unroll stats: calls=%llu hits=%llu hits1=%llu hitsN=%llu hitsVar=%llu steps=%llu | fb: disabled=%llu mem_shared=%llu chain=%llu no_dev=%llu p_min=%llu prob=%llu catchup_only=%llu lt2=%llu uneq_keep=%llu uneq_steps=%llu pos_gap=%llu batch=%llu kv_full=%llu api=%llu\n",
                     (unsigned long long) unroll_stats.decode_calls,
                     (unsigned long long) unroll_stats.hits,
                     (unsigned long long) unroll_stats.hits_1seq,
                     (unsigned long long) unroll_stats.hits_multi_seq,
+                    (unsigned long long) unroll_stats.hits_var_keep,
                     (unsigned long long) unroll_stats.steps_total,
                     (unsigned long long) unroll_stats.fb_disabled,
                     (unsigned long long) unroll_stats.fb_mem_shared,
@@ -2653,12 +2655,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             std::vector<llama_seq_id> active_seqs;
-            int32_t common_n_keep  = -1;
+            std::vector<int32_t>      active_n_keep;
             int32_t common_n_steps = -1;
 
             if (can_unroll) {
                 const int32_t n_ctx_seq = (int32_t) llama_n_ctx_seq(ctx_dft);
                 active_seqs.reserve(n_drafting);
+                active_n_keep.reserve(n_drafting);
 
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq && can_unroll; ++seq_id) {
                     const bool has_def = deferred_n_keep[seq_id] > 0 && !deferred_toks[seq_id].empty();
@@ -2675,14 +2678,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     auto & dp = dparams[seq_id];
                     if (dp.result_q != nullptr) {
                         unroll_stats.fb_probabilistic++;
-                        can_unroll = false;
-                        break;
-                    }
-
-                    if (common_n_keep < 0) {
-                        common_n_keep = n_keep_s;
-                    } else if (common_n_keep != n_keep_s) {
-                        unroll_stats.fb_unequal_n_keep++;
                         can_unroll = false;
                         break;
                     }
@@ -2731,20 +2726,47 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
 
                     active_seqs.push_back(seq_id);
+                    active_n_keep.push_back(n_keep_s);
                 }
             }
 
             if (can_unroll && !active_seqs.empty()) {
-                const uint64_t n_act_u64   = (uint64_t) active_seqs.size();
-                const uint64_t seq_len_u64 = (uint64_t) common_n_keep + (uint64_t) common_n_steps;
-                const uint64_t n_total_u64 = n_act_u64 * seq_len_u64;
-                const uint64_t n_b_dft     = (uint64_t) llama_n_batch(ctx_dft);
-                const uint64_t n_ub_dft    = (uint64_t) llama_n_ubatch(ctx_dft);
+                const uint64_t n_act_u64 = (uint64_t) active_seqs.size();
+                const uint64_t n_b_dft   = (uint64_t) llama_n_batch(ctx_dft);
+                const uint64_t n_ub_dft  = (uint64_t) llama_n_ubatch(ctx_dft);
+                uint64_t n_step0_u64     = 0;
+                uint64_t n_total_u64     = 0;
+                bool all_equal_keep      = true;
+                bool any_deferred        = false;
+                bool count_overflow      = false;
+
+                for (size_t q = 0; q < active_seqs.size(); ++q) {
+                    const uint64_t nk_q = (uint64_t) active_n_keep[q];
+                    if (q > 0 && active_n_keep[q] != active_n_keep[0]) {
+                        all_equal_keep = false;
+                    }
+                    if (nk_q > 0) {
+                        any_deferred = true;
+                    }
+                    if (nk_q > (uint64_t) std::numeric_limits<int32_t>::max() - (uint64_t) common_n_steps) {
+                        count_overflow = true;
+                        break;
+                    }
+                    const uint64_t s0_q = nk_q + 1;
+                    const uint64_t sl_q = nk_q + (uint64_t) common_n_steps;
+                    if (n_step0_u64 > (uint64_t) std::numeric_limits<int32_t>::max() - s0_q ||
+                        n_total_u64 > (uint64_t) std::numeric_limits<int32_t>::max() - sl_q) {
+                        count_overflow = true;
+                        break;
+                    }
+                    n_step0_u64 += s0_q;
+                    n_total_u64 += sl_q;
+                }
 
                 if (common_n_steps > LLAMA_MTP_UNROLL_MAX_STEPS) {
                     unroll_stats.fb_api_unsupported++;
                     can_unroll = false;
-                } else if (n_total_u64 > n_b_dft || n_total_u64 > n_ub_dft || n_total_u64 > (uint64_t) std::numeric_limits<int32_t>::max()) {
+                } else if (count_overflow || n_total_u64 > n_b_dft || n_total_u64 > n_ub_dft) {
                     unroll_stats.fb_batch_limit++;
                     can_unroll = false;
                 } else {
@@ -2752,7 +2774,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     bool upload_ok = true;
                     for (int32_t q = 0; q < n_act; ++q) {
                         const llama_seq_id seq_id = active_seqs[q];
-                        const bool has_def = common_n_keep > 0;
+                        const bool has_def = active_n_keep[q] > 0;
                         const float * upload_h = has_def ? deferred_prev_h[seq_id].data() : pending_h[seq_id].data();
                         if (!llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, upload_h)) {
                             upload_ok = false;
@@ -2767,10 +2789,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         batch.clear();
                         for (int32_t q = 0; q < n_act; ++q) {
                             const llama_seq_id seq_id = active_seqs[q];
+                            const int32_t n_keep_q = active_n_keep[q];
                             auto & dp = dparams[seq_id];
                             const auto & toks = deferred_toks[seq_id];
 
-                            for (int32_t j = 0; j < common_n_keep; ++j) {
+                            for (int32_t j = 0; j < n_keep_q; ++j) {
                                 const int32_t idx = batch.add(toks[j].id, toks[j].pos, seq_id, false);
                                 const int32_t h_row_idx = (j == 0) ? (n_batch_tgt + seq_id) : (deferred_row0[seq_id] + j - 1);
                                 batch.set_embd_state_row(idx, h_row_idx);
@@ -2778,8 +2801,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                             {
                                 const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-                                const int32_t h_row_idx = (common_n_keep > 0)
-                                    ? (deferred_row0[seq_id] + common_n_keep - 1)
+                                const int32_t h_row_idx = (n_keep_q > 0)
+                                    ? (deferred_row0[seq_id] + n_keep_q - 1)
                                     : (n_batch_tgt + seq_id);
                                 batch.set_embd_state_row(idx, h_row_idx);
                             }
@@ -2792,18 +2815,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                         std::vector<llama_token> tok_ids((size_t) common_n_steps * n_act, LLAMA_TOKEN_NULL);
                         llama_mtp_unroll_params uparams = {};
-                        uparams.n_steps     = common_n_steps;
-                        uparams.n_seq       = n_act;
-                        uparams.n_keep      = common_n_keep;
-                        uparams.n_step0_tok = (int32_t) ((uint64_t) n_act * ((uint64_t) common_n_keep + 1));
+                        uparams.n_steps        = common_n_steps;
+                        uparams.n_seq          = n_act;
+                        uparams.n_keep         = all_equal_keep ? active_n_keep[0] : 0;
+                        uparams.n_step0_tok    = (int32_t) n_step0_u64;
+                        uparams.n_keep_per_seq = all_equal_keep ? nullptr : active_n_keep.data();
 
                         llama_mtp_unroll_out uout = {};
                         uout.tok_ids = tok_ids.data();
 
                         const int32_t ret = llama_process_mtp_unroll(ctx_dft, batch.get(), &uparams, &uout);
                         if (ret == 0) {
-                            if (common_n_keep > 0) {
-                                clear_deferred_only(-1);
+                            if (any_deferred) {
+                                for (llama_seq_id seq_id : active_seqs) {
+                                    clear_deferred_only(seq_id);
+                                }
+                                update_has_deferred();
                             }
                             for (int32_t q = 0; q < n_act; ++q) {
                                 const llama_seq_id seq_id = active_seqs[q];
@@ -2825,6 +2852,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                             } else {
                                 unroll_stats.hits_multi_seq++;
                             }
+                            if (!all_equal_keep) {
+                                unroll_stats.hits_var_keep++;
+                            }
                             unroll_stats.steps_total += (uint64_t) common_n_steps * n_act;
                             return;
                         }
@@ -2841,6 +2871,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         // ret == 1 (KV full) or ret == -1 (ineligible/unsupported before KV mutation): safe fallback.
                         if (ret == 1) {
                             unroll_stats.fb_kv_full++;
+                        } else if (!all_equal_keep) {
+                            unroll_stats.fb_unequal_n_keep++;
                         } else {
                             unroll_stats.fb_api_unsupported++;
                         }

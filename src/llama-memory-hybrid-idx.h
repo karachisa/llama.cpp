@@ -57,6 +57,13 @@ public:
             uint32_t n_ubatch,
             bool embd_all) override;
 
+    // Dedicated single-ubatch batch init for variable-length step-0 MTP unrolling.
+    // Strictly requires unified KV cache (n_stream == 1), by-order k-pool indexer, and empty recurrent cache.
+    // Returns nullptr if preconditions are not met (caller must treat as pre-mutation ineligible, not KV full).
+    llama_memory_context_ptr init_batch_mtp_unroll(
+            llama_batch_allocr & balloc,
+            uint32_t n_ubatch);
+
     llama_memory_context_ptr init_full() override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
@@ -220,30 +227,50 @@ public:
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
 
-    // Unrolled multi-step MTP support (single complete ubatch with equal-length independent sequences).
+    // Unrolled multi-step MTP support (single complete ubatch; variable per-sequence lengths allowed in unified mode).
     struct unroll_sinfo_map {
-        bool     unified = false;
-        uint32_t n_seq   = 0;
-        uint32_t seq_len = 0;
+        bool                  unified = false;
+        uint32_t              n_seq   = 0;
+        uint32_t              seq_len = 0; // non-zero when all seq_lens are equal
+        std::vector<uint32_t> seq_lens;
+        std::vector<uint32_t> seq_offs;
+        uint32_t              n_total = 0;
 
         static bool init(
                 const llama_kv_cache::slot_info & sinfo,
-                uint32_t n_seq,
-                uint32_t seq_len,
+                const std::vector<uint32_t> & seq_lens_in,
                 uint32_t n_stream_kv,
                 unroll_sinfo_map & out) {
-            if (n_seq == 0 || seq_len == 0 || n_stream_kv == 0 ||
+            if (seq_lens_in.empty() || n_stream_kv == 0 ||
                 sinfo.empty() || sinfo.idxs.size() != sinfo.strm.size()) {
                 return false;
             }
-            const uint64_t total = (uint64_t) n_seq * seq_len;
+            const uint32_t n_seq_in = (uint32_t) seq_lens_in.size();
+            std::vector<uint32_t> offs(n_seq_in, 0);
+            uint64_t total = 0;
+            bool all_equal = true;
+            for (uint32_t q = 0; q < n_seq_in; ++q) {
+                if (seq_lens_in[q] == 0) {
+                    return false;
+                }
+                if (seq_lens_in[q] != seq_lens_in[0]) {
+                    all_equal = false;
+                }
+                if (total > (uint64_t) UINT32_MAX - seq_lens_in[q]) {
+                    return false;
+                }
+                offs[q] = (uint32_t) total;
+                total += seq_lens_in[q];
+            }
+
             const uint64_t n_str = sinfo.n_stream();
             const uint64_t sz    = sinfo.size();
 
+            bool is_unified = false;
             if (n_stream_kv == 1 && n_str == 1 && sz == total) {
-                out = { true, n_seq, seq_len };
-            } else if (n_stream_kv > 1 && n_str == n_seq && sz == seq_len) {
-                out = { false, n_seq, seq_len };
+                is_unified = true;
+            } else if (all_equal && n_stream_kv > 1 && n_str == n_seq_in && sz == seq_lens_in[0]) {
+                is_unified = false;
             } else {
                 return false;
             }
@@ -256,7 +283,26 @@ public:
                     return false;
                 }
             }
+
+            out.unified  = is_unified;
+            out.n_seq    = n_seq_in;
+            out.seq_len  = all_equal ? seq_lens_in[0] : 0u;
+            out.seq_lens = seq_lens_in;
+            out.seq_offs = std::move(offs);
+            out.n_total  = (uint32_t) total;
             return true;
+        }
+
+        static bool init(
+                const llama_kv_cache::slot_info & sinfo,
+                uint32_t n_seq_in,
+                uint32_t seq_len_in,
+                uint32_t n_stream_kv,
+                unroll_sinfo_map & out) {
+            if (n_seq_in == 0 || seq_len_in == 0 || (uint64_t) n_seq_in * seq_len_in > (uint64_t) UINT32_MAX) {
+                return false;
+            }
+            return init(sinfo, std::vector<uint32_t>(n_seq_in, seq_len_in), n_stream_kv, out);
         }
 
         uint32_t stream_idx(uint32_t q) const {
@@ -264,7 +310,7 @@ public:
         }
 
         uint32_t token_idx(uint32_t q, uint32_t t) const {
-            return unified ? q * seq_len + t : t;
+            return unified ? seq_offs[q] + t : t;
         }
     };
 
@@ -272,9 +318,11 @@ public:
 
     // Pre-apply eligibility check: verifies by_order mode, matching KV cache geometry, single ubatch,
     // independent non-shared sequence slots, and conservative non-rep padding headroom.
+    bool can_kpool_unroll(uint32_t n_steps, const std::vector<uint32_t> & n_keep_seq, const llama_ubatch & ubatch) const;
     bool can_kpool_unroll(uint32_t n_steps, uint32_t n_seq, uint32_t n_keep, const llama_ubatch & ubatch) const;
 
     // Build per-step k-pool plan after apply(). Returns false if insufficient safe non-rep pad cells exist.
+    bool kpool_build_unroll(uint32_t n_steps, const std::vector<uint32_t> & n_keep_seq, const llama_ubatch & ubatch);
     bool kpool_build_unroll(uint32_t n_steps, uint32_t n_seq, uint32_t n_keep, const llama_ubatch & ubatch);
 
     uint32_t get_n_kpool_new_step(uint32_t step) const;
