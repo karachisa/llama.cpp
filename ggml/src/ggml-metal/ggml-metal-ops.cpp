@@ -115,8 +115,9 @@ struct ggml_metal_op {
 
     int debug_graph;
 
-    // GET_ROWS nodes deferred directly into a single downstream LIGHTNING_INDEXER in this encoder
+    // GET_ROWS / constant FILL nodes deferred directly into a single downstream LIGHTNING_INDEXER in this encoder
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> deferred_indexer_get_rows;
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> deferred_indexer_fill;
 
     int get_raw_idx(int i) const {
         assert(i >= 0 && i < (int) idxs.size());
@@ -238,16 +239,24 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
 
     int n_fuse = 1;
 
-    // If a deferred GET_ROWS is fused into this LIGHTNING_INDEXER, track its actual K and idx
-    // source ranges for concurrency checking and registration without mutating the graph node.
+    // If deferred GET_ROWS and/or constant FILL nodes are fused into this LIGHTNING_INDEXER,
+    // track the effective source ranges on a single fused_li_node copy without mutating the graph.
     ggml_tensor fused_li_node;
     const ggml_tensor * conc_node = node;
     if (node->op == GGML_OP_LIGHTNING_INDEXER) {
         auto it_gr = ctx->deferred_indexer_get_rows.find(node);
-        if (it_gr != ctx->deferred_indexer_get_rows.end() && node->src[4] == nullptr) {
+        auto it_wf = ctx->deferred_indexer_fill.find(node);
+        const bool has_gr = (it_gr != ctx->deferred_indexer_get_rows.end() && node->src[4] == nullptr);
+        const bool has_wf = (it_wf != ctx->deferred_indexer_fill.end());
+        if (has_gr || has_wf) {
             fused_li_node = *node;
-            fused_li_node.src[1] = it_gr->second->src[0];
-            fused_li_node.src[4] = it_gr->second->src[1];
+            if (has_gr) {
+                fused_li_node.src[1] = it_gr->second->src[0];
+                fused_li_node.src[4] = it_gr->second->src[1];
+            }
+            if (has_wf) {
+                fused_li_node.src[2] = nullptr;
+            }
             conc_node = &fused_li_node;
         }
     }
@@ -964,8 +973,17 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static const ggml_tensor * ggml_metal_find_fused_lightning_indexer_fill(ggml_metal_op_t ctx, int idx);
+
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (op->op == GGML_OP_FILL && ctx->use_fusion()) {
+        if (const ggml_tensor * li = ggml_metal_find_fused_lightning_indexer_fill(ctx, idx)) {
+            ctx->deferred_indexer_fill[li] = op;
+            return 1;
+        }
+    }
 
     // the sigmoid and sqrt(softplus) fusions anchor at the gating unary node
     if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
@@ -1714,8 +1732,13 @@ static const ggml_tensor * ggml_metal_find_fused_lightning_indexer(ggml_metal_op
                 cand->src[1]->ne[3] == 1) {
                 if (!ggml_metal_tensors_may_alias(cand, k_src) &&
                     !ggml_metal_tensors_may_alias(cand, i_src)) {
-                    li = cand;
-                    continue;
+                    auto it_wf = ctx->deferred_indexer_fill.find(cand);
+                    if (it_wf == ctx->deferred_indexer_fill.end() ||
+                        (!ggml_metal_tensors_may_alias(it_wf->second, k_src) &&
+                         !ggml_metal_tensors_may_alias(it_wf->second, i_src))) {
+                        li = cand;
+                        continue;
+                    }
                 }
             }
 
@@ -1726,6 +1749,85 @@ static const ggml_tensor * ggml_metal_find_fused_lightning_indexer(ggml_metal_op
             if (ggml_metal_tensors_may_alias(cand, k_src) ||
                 ggml_metal_tensors_may_alias(cand, i_src)) {
                 return nullptr;
+            }
+        }
+    }
+
+    return li;
+}
+
+static const ggml_tensor * ggml_metal_find_fused_lightning_indexer_fill(ggml_metal_op_t ctx, int idx) {
+    const ggml_tensor * fill = ctx->node(idx);
+    if (!fill || fill->op != GGML_OP_FILL || fill->type != GGML_TYPE_F32 || fill->view_src != nullptr) {
+        return nullptr;
+    }
+    if ((fill->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || (fill->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return nullptr;
+    }
+    if (ggml_is_empty(fill)) {
+        return nullptr;
+    }
+
+    const ggml_cgraph * gf = ctx->get_graph();
+    const int fill_raw_idx = ctx->get_raw_idx(idx);
+    if (ggml_node_get_use_count(gf, fill_raw_idx) != 1) {
+        return nullptr;
+    }
+
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    const int gi_start = fill_raw_idx + 1;
+    const int gi_end   = ctx->get_idx_end();
+
+    const ggml_tensor * li = nullptr;
+
+    for (int gi = gi_start; gi < gf->n_nodes; ++gi) {
+        const ggml_tensor * cand = gf->nodes[gi];
+        bool uses_fill = false;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (cand->src[s] == fill) {
+                uses_fill = true;
+            }
+        }
+
+        if (gi >= gi_end) {
+            if (uses_fill) {
+                return nullptr;
+            }
+            continue;
+        }
+
+        if (uses_fill) {
+            if (!li && cand->op == GGML_OP_LIGHTNING_INDEXER && cand->src[2] == fill &&
+                cand->src[0] != fill && cand->src[1] != fill && cand->src[3] != fill && cand->src[4] != fill &&
+                (cand->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !ggml_is_empty(cand) &&
+                cand->type == GGML_TYPE_F32 &&
+                cand->src[0]->type == GGML_TYPE_F32 &&
+                cand->src[3]->type == GGML_TYPE_F16 &&
+                cand->src[0]->ne[0] == OP_LIGHTNING_INDEXER_DK) {
+                auto it_gr = ctx->deferred_indexer_get_rows.find(cand);
+                const ggml_tensor * eff_k   = (it_gr != ctx->deferred_indexer_get_rows.end() && cand->src[4] == nullptr) ? it_gr->second->src[0] : cand->src[1];
+                const ggml_tensor * eff_idx = (it_gr != ctx->deferred_indexer_get_rows.end() && cand->src[4] == nullptr) ? it_gr->second->src[1] : cand->src[4];
+                if (ggml_metal_indexer_supports_k_type(eff_k->type, props_dev) &&
+                    !ggml_metal_tensors_may_alias(cand, fill) &&
+                    !ggml_metal_tensors_may_alias(fill, cand->src[0]) &&
+                    !ggml_metal_tensors_may_alias(fill, eff_k) &&
+                    !ggml_metal_tensors_may_alias(fill, cand->src[3]) &&
+                    (!eff_idx || !ggml_metal_tensors_may_alias(fill, eff_idx))) {
+                    li = cand;
+                    continue;
+                }
+            }
+            return nullptr;
+        }
+
+        if (!li && !ggml_metal_is_noop_op(cand->op) && !ggml_is_empty(cand)) {
+            if (ggml_metal_tensors_may_alias(cand, fill)) {
+                return nullptr;
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (cand->src[s] && ggml_metal_tensors_may_alias(cand->src[s], fill)) {
+                    return nullptr;
+                }
             }
         }
     }
@@ -1918,6 +2020,15 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         ctx->deferred_indexer_get_rows.erase(it_gr);
     }
 
+    bool  const_w     = false;
+    float const_w_val = 0.0f;
+    auto it_wf = ctx->deferred_indexer_fill.find(op);
+    if (it_wf != ctx->deferred_indexer_fill.end()) {
+        const_w     = true;
+        const_w_val = ggml_get_op_params_f32(it_wf->second, 0);
+        ctx->deferred_indexer_fill.erase(it_wf);
+    }
+
     const bool has_idx = (idx_t != nullptr);
     const int32_t n_kv = has_idx ? (int32_t) idx_t->ne[0] : (int32_t) k->ne[2];
     const int32_t n_k_rows = has_idx ? (int32_t) k->ne[1] : n_kv;
@@ -1953,16 +2064,17 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         /*.nbq3      =*/ q->nb[3],
         /*.nbk2      =*/ nbk2,
         /*.nbk3      =*/ nbk3,
-        /*.nbw1      =*/ w->nb[1],
-        /*.nbw3      =*/ w->nb[3],
+        /*.nbw1      =*/ const_w ? 0 : w->nb[1],
+        /*.nbw3      =*/ const_w ? 0 : w->nb[3],
         /*.nbm1      =*/ m->nb[1],
         /*.nbm3      =*/ m->nb[3],
         /*.nbi0      =*/ nbi0,
+        /*.const_w   =*/ const_w_val,
     };
 
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(k),  2);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(const_w ? q : w), 3);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(has_idx ? idx_t : q), 6);
@@ -1996,13 +2108,13 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, has_idx, nbptg, variant);
+    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, has_idx, nbptg, variant, const_w);
     if (variant != 0 && (!pipeline.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < 32*nsg)) {
         variant  = 0;
         nsg      = def_nsg;
         nkptg    = def_nkptg;
         nbptg    = def_nbptg;
-        pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, has_idx, nbptg, variant);
+        pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, has_idx, nbptg, variant, const_w);
     }
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);

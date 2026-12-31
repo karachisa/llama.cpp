@@ -1495,6 +1495,7 @@ typedef struct {
     uint64_t nbm1;
     uint64_t nbm3;
     uint64_t nbi0;
+    float    const_w;
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {

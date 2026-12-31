@@ -435,6 +435,7 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 constant short FC_lightning_indexer_nh      [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
 constant bool  FC_lightning_indexer_has_idx [[function_constant(FC_LIGHTNING_INDEXER + 1)]];
 constant short FC_lightning_indexer_nbptg   [[function_constant(FC_LIGHTNING_INDEXER + 2)]];
+constant bool  FC_lightning_indexer_const_w [[function_constant(FC_LIGHTNING_INDEXER + 3)]];
 
 template<
     typename kd4x4_t,
@@ -549,7 +550,9 @@ kernel void kernel_lightning_indexer(
             if (tiitg < NHPTG) {
                 const short tb = tiitg >> 2;
                 const short ih = tiitg & 3;
-                sw[tiitg] = (tb == 0 || has_b1) ? ((device const float *) (tb == 0 ? pw0 : pw1))[ih] : 0.0f;
+                sw[tiitg] = (tb == 0 || has_b1)
+                    ? (FC_lightning_indexer_const_w ? args.const_w : ((device const float *) (tb == 0 ? pw0 : pw1))[ih])
+                    : 0.0f;
             }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -622,7 +625,9 @@ kernel void kernel_lightning_indexer(
             }
 
             if (tiitg < NHPTG) {
-                sw[tiitg] = i_head + tiitg < NH ? ((device const float *) pw)[i_head + tiitg] : 0.0f;
+                sw[tiitg] = i_head + tiitg < NH
+                    ? (FC_lightning_indexer_const_w ? args.const_w : ((device const float *) pw)[i_head + tiitg])
+                    : 0.0f;
             }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -680,6 +685,18 @@ template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_f8_e4m3")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_f8_e4m3, 2, dequantize_f8_e4m3>;
 
 #ifdef GGML_METAL_HAS_TENSOR
+// Prevent fast-math from factoring a uniform weight out as (r0+r1+r2+r3)*cw so
+// NAX folded scores stay bit-exact with the unfused per-head accumulation path.
+static inline float lightning_indexer_nax_score(
+        float s0, float s1, float s2, float s3,
+        float w0, float w1, float w2, float w3) {
+    const float r0 = max(s0, 0.0f);
+    const float r1 = max(s1, 0.0f);
+    const float r2 = max(s2, 0.0f);
+    const float r3 = max(s3, 0.0f);
+    return precise::fma(r3, w3, precise::fma(r2, w2, precise::fma(r1, w1, r0 * w0)));
+}
+
 // Metal 4 NAX tensor-ops specialization for NH == 4 prefill (n_batch >= 16).
 // Uses cooperative_tensor output with aliased sq/ss threadgroup storage to stay
 // at 20 KiB shmem (dequantized K path) or 8 KiB shmem (contiguous F16 direct path)
@@ -790,12 +807,25 @@ kernel void kernel_lightning_indexer_nax(
             const int   ik   = i_kv_0 + ik_l;
             if (tb < n_tok && ik < args.n_kv) {
                 const int i_b = i_batch_0 + ib + tb;
-                device const float * pw = (device const float *) (w + (uint64_t) i_b*args.nbw1 + (uint64_t) i_stream*args.nbw3);
                 const short rbase = tb * 4;
-                const float score = max(ss[(rbase + 0)*NK + ik_l], 0.0f)*pw[0]
-                                  + max(ss[(rbase + 1)*NK + ik_l], 0.0f)*pw[1]
-                                  + max(ss[(rbase + 2)*NK + ik_l], 0.0f)*pw[2]
-                                  + max(ss[(rbase + 3)*NK + ik_l], 0.0f)*pw[3];
+                float score;
+                if (FC_lightning_indexer_const_w) {
+                    const float cw = args.const_w;
+                    score = lightning_indexer_nax_score(
+                        ss[(rbase + 0)*NK + ik_l],
+                        ss[(rbase + 1)*NK + ik_l],
+                        ss[(rbase + 2)*NK + ik_l],
+                        ss[(rbase + 3)*NK + ik_l],
+                        cw, cw, cw, cw);
+                } else {
+                    device const float * pw = (device const float *) (w + (uint64_t) i_b*args.nbw1 + (uint64_t) i_stream*args.nbw3);
+                    score = lightning_indexer_nax_score(
+                        ss[(rbase + 0)*NK + ik_l],
+                        ss[(rbase + 1)*NK + ik_l],
+                        ss[(rbase + 2)*NK + ik_l],
+                        ss[(rbase + 3)*NK + ik_l],
+                        pw[0], pw[1], pw[2], pw[3]);
+                }
                 device const half  * pm = (device const half  *) (m   + (uint64_t) i_b*args.nbm1 + (uint64_t) (i_stream % args.mask_ne3)*args.nbm3);
                 device       float * pd = (device       float *) (dst + (uint64_t) i_b*args.nb1  + (uint64_t) i_stream*args.nb3);
                 pd[ik] = score + (float) pm[ik];
@@ -899,12 +929,25 @@ kernel void kernel_lightning_indexer_nax_f16_direct(
             const int   ik   = i_kv_0 + ik_l;
             if (tb < n_tok && ik < args.n_kv) {
                 const int i_b = i_batch_0 + ib + tb;
-                device const float * pw = (device const float *) (w + (uint64_t) i_b*args.nbw1 + (uint64_t) i_stream*args.nbw3);
                 const short rbase = tb * 4;
-                const float score = max(ss[(rbase + 0)*NK + ik_l], 0.0f)*pw[0]
-                                  + max(ss[(rbase + 1)*NK + ik_l], 0.0f)*pw[1]
-                                  + max(ss[(rbase + 2)*NK + ik_l], 0.0f)*pw[2]
-                                  + max(ss[(rbase + 3)*NK + ik_l], 0.0f)*pw[3];
+                float score;
+                if (FC_lightning_indexer_const_w) {
+                    const float cw = args.const_w;
+                    score = lightning_indexer_nax_score(
+                        ss[(rbase + 0)*NK + ik_l],
+                        ss[(rbase + 1)*NK + ik_l],
+                        ss[(rbase + 2)*NK + ik_l],
+                        ss[(rbase + 3)*NK + ik_l],
+                        cw, cw, cw, cw);
+                } else {
+                    device const float * pw = (device const float *) (w + (uint64_t) i_b*args.nbw1 + (uint64_t) i_stream*args.nbw3);
+                    score = lightning_indexer_nax_score(
+                        ss[(rbase + 0)*NK + ik_l],
+                        ss[(rbase + 1)*NK + ik_l],
+                        ss[(rbase + 2)*NK + ik_l],
+                        ss[(rbase + 3)*NK + ik_l],
+                        pw[0], pw[1], pw[2], pw[3]);
+                }
                 device const half  * pm = (device const half  *) (m   + (uint64_t) i_b*args.nbm1 + (uint64_t) (i_stream % args.mask_ne3)*args.nbm3);
                 device       float * pd = (device       float *) (dst + (uint64_t) i_b*args.nb1  + (uint64_t) i_stream*args.nb3);
                 pd[ik] = score + (float) pm[ik];

@@ -1012,6 +1012,97 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// M3-C2d: LIGHTNING_INDEXER with normal weights, out-of-place GGML_OP_FILL (folded),
+// in-place ggml_fill_inplace (negative test, must NOT fold), and optional GET_ROWS gather.
+struct test_lightning_indexer_fill : public test_case {
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+    bool run_whole_graph() override { return true; }
+
+    const int64_t   hsk;
+    const int64_t   nh;
+    const int64_t   kv;
+    const int64_t   nb;
+    const int64_t   ns;
+    const int64_t   nm;
+    const ggml_type type_K;
+    const int       fill_mode; // 0 = normal w, 1 = ggml_fill (fold), 2 = ggml_fill_inplace (no fold)
+    const bool      use_get_rows;
+
+    std::string vars() override {
+        return VARS_TO_STR9(hsk, nh, kv, nb, ns, nm, type_K, fill_mode, use_get_rows);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_lightning_indexer_fill(int64_t hsk, int64_t nh, int64_t kv, int64_t nb, int64_t ns, int64_t nm,
+            ggml_type type_K, int fill_mode, bool use_get_rows = false)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K),
+          fill_mode(fill_mode), use_get_rows(use_get_rows) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
+        ggml_set_param(q);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * k = nullptr;
+        if (use_get_rows) {
+            const int64_t n_pool = kv + 16;
+            ggml_tensor * k_pool = ggml_new_tensor_2d(ctx, type_K, hsk, n_pool);
+            ggml_set_param(k_pool);
+            ggml_set_name(k_pool, "k_pool");
+
+            ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+            ggml_set_name(idx, "idx");
+
+            k = ggml_get_rows(ctx, k_pool, idx);
+            k = ggml_reshape_3d(ctx, k, hsk, 1, kv);
+            ggml_set_name(k, "k_gathered");
+        } else {
+            k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
+            ggml_set_param(k);
+            ggml_set_name(k, "k");
+        }
+
+        const float w_const = 1.0f / sqrtf((float) hsk);
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
+        ggml_set_name(w, "w_base");
+        if (fill_mode == 1) {
+            w = ggml_fill(ctx, w, w_const);
+            ggml_set_name(w, "w_fill");
+        } else if (fill_mode == 2) {
+            w = ggml_fill_inplace(ctx, w, w_const);
+            ggml_set_name(w, "w_fill_inplace");
+        }
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
+        ggml_set_param(m);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "idx") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = (int32_t) ((i * 7 + 3) % (kv + 16));
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -2360,6 +2451,22 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+
+    // M3-C2d: constant FILL fold into LIGHTNING_INDEXER across SIMD (NH=4 and general),
+    // NAX, NAX-F16 direct, odd token counts, negative in-place FILL, and combined GET_ROWS + FILL.
+    for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        for (int nh : { 4, 6 }) {
+            for (int bs : { 1, 3, 17, 33 }) {
+                const int ns = (nh == 4 && bs == 17) ? 2 : 1;
+                for (int fill_mode : { 0, 1, 2 }) {
+                    test_cases.emplace_back(new test_lightning_indexer_fill(128, nh, 129, bs, ns, 1, type_K, fill_mode, false));
+                }
+            }
+        }
+        // Combined GET_ROWS + constant FILL on the same LIGHTNING_INDEXER node
+        test_cases.emplace_back(new test_lightning_indexer_fill(128, 4, 129, 3,  1, 1, type_K, 1, true));
+        test_cases.emplace_back(new test_lightning_indexer_fill(128, 4, 129, 33, 1, 1, type_K, 1, true));
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

@@ -689,7 +689,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
         ggml_type type_k,
         bool has_idx,
         int16_t nbptg,
-        int variant) {
+        int variant,
+        bool const_w) {
     GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER);
 
     char base[256];
@@ -700,35 +701,35 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
     if (variant == 2) {
         GGML_ASSERT(nh == 4 && type_k == GGML_TYPE_F16 && !has_idx);
         snprintf(base, 256, "kernel_lightning_indexer_nax_f16_direct");
-        snprintf(name, 256, "%s_nb=%d", base, nbptg);
+        snprintf(name, 256, "%s_nb=%d_cw=%d", base, nbptg, const_w ? 1 : 0);
     } else if (variant == 1) {
         GGML_ASSERT(nh == 4);
         snprintf(base, 256, "kernel_lightning_indexer_nax_%s", ggml_type_name(type_k));
-        snprintf(name, 256, "%s_idx=%d_nb=%d", base, has_idx ? 1 : 0, nbptg);
+        snprintf(name, 256, "%s_idx=%d_nb=%d_cw=%d", base, has_idx ? 1 : 0, nbptg, const_w ? 1 : 0);
     } else {
         snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(type_k));
-        snprintf(name, 256, "%s_nh=%d_idx=%d_nb=%d", base, nh, has_idx ? 1 : 0, nbptg);
+        snprintf(name, 256, "%s_nh=%d_idx=%d_nb=%d_cw=%d", base, nh, has_idx ? 1 : 0, nbptg, const_w ? 1 : 0);
     }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
         if (variant == 2) {
-            res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+            ggml_metal_cv_set_bool(cv, const_w, FC_LIGHTNING_INDEXER + 3);
+        } else if (variant == 1) {
+            ggml_metal_cv_set_bool(cv, has_idx, FC_LIGHTNING_INDEXER + 1);
+            ggml_metal_cv_set_bool(cv, const_w, FC_LIGHTNING_INDEXER + 3);
         } else {
-            ggml_metal_cv_t cv = ggml_metal_cv_init();
-
-            if (variant == 1) {
-                ggml_metal_cv_set_bool (cv, has_idx, FC_LIGHTNING_INDEXER + 1);
-            } else {
-                ggml_metal_cv_set_int16(cv, nh,      FC_LIGHTNING_INDEXER + 0);
-                ggml_metal_cv_set_bool (cv, has_idx, FC_LIGHTNING_INDEXER + 1);
-                ggml_metal_cv_set_int16(cv, nbptg,   FC_LIGHTNING_INDEXER + 2);
-            }
-
-            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-
-            ggml_metal_cv_free(cv);
+            ggml_metal_cv_set_int16(cv, nh,      FC_LIGHTNING_INDEXER + 0);
+            ggml_metal_cv_set_bool (cv, has_idx, FC_LIGHTNING_INDEXER + 1);
+            ggml_metal_cv_set_int16(cv, nbptg,   FC_LIGHTNING_INDEXER + 2);
+            ggml_metal_cv_set_bool (cv, const_w, FC_LIGHTNING_INDEXER + 3);
         }
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
     }
 
     return res;
