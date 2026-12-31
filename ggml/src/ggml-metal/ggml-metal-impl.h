@@ -1543,6 +1543,9 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb3;
+    uint64_t nb1_i32;
+    uint64_t nb2_i32;
+    uint64_t nb3_i32;
     uint64_t nbk0;
     uint64_t nbk1;
     uint64_t nbk2;

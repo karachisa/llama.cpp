@@ -1215,6 +1215,112 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// Adjacent dual-output pair: sel_rows (I32) followed immediately by sel (F16/F32)
+// Tests M3-C1 encoder pairing, duplicate/NaN/Inf/-1 handling, and scratch boundaries.
+struct test_top_k_rows_dual : public test_top_k_mask {
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { sel_rows, sel_mask }; }
+
+    const ggml_type type_mask;
+    const int64_t   n_pad;
+    const int64_t   n_group;
+    const bool      inject_edge;
+
+    ggml_tensor * sel_rows = nullptr;
+    ggml_tensor * sel_mask = nullptr;
+
+    std::string vars() override {
+        return VARS_TO_STR12(type_mask, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, ns, n_pad, n_group, inject_edge);
+    }
+
+    test_top_k_rows_dual(ggml_type type_mask = GGML_TYPE_F16, int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
+            int64_t n_top = 16, int64_t n_extra = 3, bool score = true, int64_t nb = 10, int64_t ns = 1, int64_t n_pad = 5,
+            bool real = false, int64_t n_group = 4, bool inject_edge = true)
+        : test_top_k_mask(GGML_TYPE_F16, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, 1, ns, real),
+          type_mask(type_mask), n_pad(n_pad), n_group(n_group), inject_edge(inject_edge) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, 1, ns);
+        ggml_set_name(top_k, "top_k");
+
+        ggml_tensor * s = nullptr;
+        if (score) {
+            s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, 1, ns);
+            ggml_set_name(s, "score");
+        }
+
+        ggml_tensor * blocks = nullptr;
+        if (n_blk > 0) {
+            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
+            ggml_set_name(blocks, "blocks");
+        }
+
+        ggml_tensor * extra = nullptr;
+        if (n_extra > 0) {
+            extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, 1, ns);
+            ggml_set_name(extra, "extra");
+        }
+
+        const int64_t n_list = n_group == 1 ? n_top : std::min(n_pick, n_group*n_top);
+        const int64_t n_res  = n_list*std::max<int64_t>(n_blk, 1) + n_group*n_extra + n_pad;
+        const int64_t n_grp1 = (nb + n_group - 1)/n_group;
+
+        ggml_tensor * args[] = { top_k, s, blocks, extra };
+        const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
+
+        sel_rows = ggml_custom_4d(ctx, GGML_TYPE_I32, n_res, n_grp1, 1, ns, args, 4, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_top_k_rows"));
+        memcpy(&sel_rows->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_set_name(sel_rows, "sel_rows");
+
+        sel_mask = ggml_custom_4d(ctx, type_mask, n_res, n_grp1*n_group, 1, ns, args, 4, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_top_k_rows"));
+        memcpy(&sel_mask->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_set_name(sel_mask, "sel_mask");
+
+        if (gf) {
+            ggml_build_forward_expand(gf, sel_rows);
+        }
+
+        return sel_mask;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_top_k_mask::initialize_tensors(ctx);
+        if (!inject_edge) {
+            return;
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "score") == 0) {
+                std::vector<float> data(ggml_nelements(t));
+                ggml_backend_tensor_get(t, data.data(), 0, data.size()*sizeof(float));
+                for (size_t i = 0; i < data.size(); i += 17) {
+                    const size_t k = (i / 17) % 3;
+                    if (k == 0) {
+                        data[i] = std::numeric_limits<float>::quiet_NaN();
+                    } else if (k == 1) {
+                        data[i] = -INFINITY;
+                    } else {
+                        data[i] = +INFINITY;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "top_k") == 0 && n_top >= 4 && n_pick >= 4) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                ggml_backend_tensor_get(t, data.data(), 0, data.size()*sizeof(int32_t));
+                for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                    int32_t * row = data.data() + r * n_top;
+                    row[0] = -1;
+                    row[1] = (int32_t) n_pick;
+                    row[2] = row[3]; // duplicate pick: preserved in G1, deduplicated in G2..32
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // ---- FA vec (Q,NE): forced-config numerical slice (Metal only) ----
 using set_fa_vec_override_t   = void (*)(int, int);
 using clear_fa_vec_override_t = void (*)(void);
@@ -1378,6 +1484,27 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_top_k_rows(type, 196612, 4, 49153,  64, 3, true, 10, 2, 5, false, 4));
         test_cases.emplace_back(new test_top_k_rows(type, 196864, 4, 49216,  64, 3, true, 16, 2, 0, false, 4));
         test_cases.emplace_back(new test_top_k_rows(type, 524544, 4, 131136, 64, 3, true, 12, 1, 0, false, 4));
+    }
+
+    // M3-C1 adjacent dual-output top_k_rows (I32 + F16/F32 in 1 pass)
+    for (ggml_type type_mask : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        // G1 decode/verify (smem bitonic sort, duplicates preserved, NaN/Inf/-1)
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 256, 4, 64, 16, 3, true, 4, 2, 5, false, 1, true));
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 8192, 4, 2048, 512, 3, true, 1, 1, 253, true, 1, false));
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 256, 0, 0, 16, 0, false, 5, 1, 0, false, 1, true));
+        // G1 non-smem fallback (n_top > 4096)
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 5000, 0, 0, 4097, 0, true, 1, 1, 3, false, 1, true));
+        // G4/G8/G32 grouped (partial final group, duplicates deduplicated, optional inputs)
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 256, 4, 64, 16, 3, true, 10, 2, 5, false, 4, true));
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 1001, 4, 70, 16, 3, true, 13, 2, 0, false, 8, true));
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 4096, 4, 1024, 16, 3, true, 64, 1, 7, false, 32, true));
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 256, 0, 0, 16, 0, false, 10, 1, 0, false, 4, true));
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 1024, 4, 200, 32, 5, false, 6, 2, 11, false, 3, true));
+        // All 4 scratch boundaries (smem upper bound 49152 vs global scratch fallback)
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 196608, 4, 49152,  64, 3, true, 12, 1, 0, false, 4, true));
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 196612, 4, 49153,  64, 3, true, 10, 2, 5, false, 4, true));
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 196864, 4, 49216,  64, 3, true, 16, 2, 0, false, 4, true));
+        test_cases.emplace_back(new test_top_k_rows_dual(type_mask, 524544, 4, 131136, 64, 3, true, 12, 1, 0, false, 4, true));
     }
 
 #if 0
