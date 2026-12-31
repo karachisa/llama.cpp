@@ -98,19 +98,52 @@ static bool ggml_metal_fusion_same_buffer(const ggml_tensor * a, const ggml_tens
 
 // true if the memory of two tensors overlaps in the same Metal buffer
 static bool ggml_metal_fusion_overlap(const ggml_tensor * a, const ggml_tensor * b) {
-    ggml_backend_buffer_t ba = a->view_src ? a->view_src->buffer : a->buffer;
-    ggml_backend_buffer_t bb = b->view_src ? b->view_src->buffer : b->buffer;
+    if (!a || !b) {
+        return false;
+    }
+
+    const ggml_tensor * ra = a;
+    while (ra->view_src) {
+        ra = ra->view_src;
+    }
+    const ggml_tensor * rb = b;
+    while (rb->view_src) {
+        rb = rb->view_src;
+    }
+
+    ggml_backend_buffer_t ba = ra->buffer;
+    ggml_backend_buffer_t bb = rb->buffer;
+
+    if (!ba || !bb) {
+        return ra == rb;
+    }
+    if (ba != bb) {
+        return false;
+    }
+    if (!a->data || !b->data || !ba->context) {
+        return true;
+    }
 
     const ggml_metal_buffer_id bid_a = ggml_metal_buffer_get_id((ggml_metal_buffer_t) ba->context, a);
     const ggml_metal_buffer_id bid_b = ggml_metal_buffer_get_id((ggml_metal_buffer_t) bb->context, b);
 
-    if (bid_a.metal == nullptr || bid_a.metal != bid_b.metal) {
+    if (bid_a.metal == nullptr || bid_b.metal == nullptr) {
+        return true;
+    }
+    if (bid_a.metal != bid_b.metal) {
         return false;
     }
 
+    const size_t sa = a->view_src
+        ? ggml_nbytes(a)
+        : (ba->buft ? ggml_backend_buft_get_alloc_size(ba->buft, a) : ggml_nbytes(a));
+    const size_t sb = b->view_src
+        ? ggml_nbytes(b)
+        : (bb->buft ? ggml_backend_buft_get_alloc_size(bb->buft, b) : ggml_nbytes(b));
+
     return bid_a.offs <= bid_b.offs
-        ? bid_b.offs - bid_a.offs < ggml_nbytes(a)
-        : bid_a.offs - bid_b.offs < ggml_nbytes(b);
+        ? bid_b.offs - bid_a.offs < sa
+        : bid_a.offs - bid_b.offs < sb;
 }
 
 // ---- pattern checks ------------------------------------------------------
@@ -1067,6 +1100,13 @@ static bool ggml_metal_fusion_check_mul_mat_dsv4_hc_pre(
         return false;
     }
 
+    // x must not be or view the elided gate / mul_mat output
+    for (const ggml_tensor * vx = x; vx != nullptr; vx = vx->view_src) {
+        if (vx == gate_in || vx == mm) {
+            return false;
+        }
+    }
+
     if (mm->type != GGML_TYPE_F32 || src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 ||
         x->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32) {
         return false;
@@ -1120,28 +1160,24 @@ static bool ggml_metal_fusion_check_mul_mat_dsv4_hc_pre(
     raw_ops [raw_count] = GGML_OP_MUL_MAT;
     raw_count++;
 
-    if (gate_in != mm) {
-        if (gate_in->op != GGML_OP_RESHAPE || gate_in->src[0] != mm ||
-            gate_in->view_src != mm || gate_in->view_offs != 0 ||
-            gate_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate_in) ||
-            (gate_in->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-            return false;
-        }
-        if (gate_in->ne[0] != n_embd || gate_in->ne[1] != 4 ||
-            gate_in->ne[2] != x->ne[2] || gate_in->ne[3] != 1) {
-            return false;
-        }
-        const int gate_idx = ggml_metal_fusion_find_node(gf, gate_in, raw_mm + 1, raw_pre);
-        if (gate_idx < 0) {
-            return false;
-        }
-        raw_idxs[raw_count] = gate_idx;
-        raw_ops [raw_count] = GGML_OP_RESHAPE;
-        raw_count++;
-    } else if (gate_in->ne[0] != n_embd || gate_in->ne[1] != 4 ||
-               gate_in->ne[2] != x->ne[2] || gate_in->ne[3] != 1) {
+    if (gate_in == mm ||
+        gate_in->op != GGML_OP_RESHAPE || gate_in->src[0] != mm ||
+        gate_in->view_src != mm || gate_in->view_offs != 0 ||
+        gate_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate_in) ||
+        (gate_in->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
+    if (gate_in->ne[0] != n_embd || gate_in->ne[1] != 4 ||
+        gate_in->ne[2] != x->ne[2] || gate_in->ne[3] != 1) {
+        return false;
+    }
+    const int gate_idx = ggml_metal_fusion_find_node(gf, gate_in, raw_mm + 1, raw_pre);
+    if (gate_idx < 0) {
+        return false;
+    }
+    raw_idxs[raw_count] = gate_idx;
+    raw_ops [raw_count] = GGML_OP_RESHAPE;
+    raw_count++;
 
     raw_idxs[raw_count] = raw_pre;
     raw_ops [raw_count] = GGML_OP_DSV4_HC_PRE;
@@ -1184,7 +1220,8 @@ static bool ggml_metal_fusion_check_mul_mat_dsv4_hc_pre(
     }
 
     if (ggml_metal_fusion_overlap(pre, src0) || ggml_metal_fusion_overlap(pre, src1) ||
-        ggml_metal_fusion_overlap(pre, x)) {
+        ggml_metal_fusion_overlap(pre, x) ||
+        ggml_metal_fusion_overlap(x, mm) || ggml_metal_fusion_overlap(x, gate_in)) {
         return false;
     }
 

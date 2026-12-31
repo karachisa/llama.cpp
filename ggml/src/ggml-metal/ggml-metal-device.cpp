@@ -1534,7 +1534,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_scale
     GGML_ASSERT(tiling.rt == 1);
 
     auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_scale_silu(lib, op, tiling.nsg, tiling.nt, write_scale);
-    while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg * 32) {
+    while (pipeline.pipeline && tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg * 32) {
         tiling.nsg /= 2;
         pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_scale_silu(lib, op, tiling.nsg, tiling.nt, write_scale);
     }

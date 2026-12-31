@@ -1781,14 +1781,17 @@ struct test_hc_up_dsv4_hc_pre : public test_case {
     const float     scale;
     const bool      gated;
     const bool      gate_multi_use;
+    const bool      x_alias_gate;
 
     std::vector<ggml_tensor *> verify;
 
     test_hc_up_dsv4_hc_pre(
             ggml_type wtype, int64_t k, int64_t n_embd, int64_t n_tokens,
-            float scale = 0.25f, bool gated = true, bool gate_multi_use = false)
+            float scale = 0.25f, bool gated = true, bool gate_multi_use = false,
+            bool x_alias_gate = false)
         : wtype(wtype), k(k), n_embd(n_embd), n_tokens(n_tokens),
-          scale(scale), gated(gated), gate_multi_use(gate_multi_use) {}
+          scale(scale), gated(gated), gate_multi_use(gate_multi_use),
+          x_alias_gate(x_alias_gate) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1796,7 +1799,7 @@ struct test_hc_up_dsv4_hc_pre : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(wtype, k, n_embd, n_tokens, scale, gated, gate_multi_use);
+        return VARS_TO_STR8(wtype, k, n_embd, n_tokens, scale, gated, gate_multi_use, x_alias_gate);
     }
 
     bool run_whole_graph() override { return true; }
@@ -1810,9 +1813,11 @@ struct test_hc_up_dsv4_hc_pre : public test_case {
         constexpr int64_t n_hc = 4;
         verify.clear();
 
-        ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+        ggml_tensor * x  = x_alias_gate ? nullptr : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
         ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
-        ggml_set_name(x, "x");
+        if (x) {
+            ggml_set_name(x, "x");
+        }
         ggml_set_name(lo, "lo");
 
         ggml_tensor * mixed = nullptr;
@@ -1823,7 +1828,7 @@ struct test_hc_up_dsv4_hc_pre : public test_case {
             gate = ggml_mul_mat(ctx, w_up, lo);
             ggml_set_name(gate, "gate");
             ggml_tensor * gate_3d = ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens);
-            mixed = ggml_dsv4_hc_pre_gated(ctx, x, gate_3d, scale);
+            mixed = ggml_dsv4_hc_pre_gated(ctx, x_alias_gate ? gate_3d : x, gate_3d, scale);
         } else {
             ggml_tensor * w_pre = ggml_new_tensor_2d(ctx, wtype, k, n_hc);
             ggml_set_name(w_pre, "w_pre");
@@ -4874,6 +4879,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, 2048, n_tokens, 0.5f));
         test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, 2048, n_tokens, 0.25f, false, false));
         test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, 2048, n_tokens, 0.25f, true,  true));
+    }
+    // Negative fallback: x aliases gate_in (x == g == reshape(mm)) at pp1 (T=1) and pp4 (T=4)
+    for (int64_t n_tokens : { 1, 4 }) {
+        test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, 2048, n_tokens, 0.25f, true, false, true));
     }
     // Combined A1 + A2 build_hc_mix chain
     for (int64_t n_tokens : { 1, 4, 8, 9 }) {

@@ -4126,7 +4126,7 @@ size_t ggml_metal_op_mul_mat_extra_tmp(const ggml_tensor * op, const ggml_metal_
 static int ggml_metal_op_mul_mat_scale_silu(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    if (op->src[0]->type != GGML_TYPE_Q8_0 || op->src[1]->type != GGML_TYPE_F32) {
+    if (!ctx->use_fusion() || op->src[0]->type != GGML_TYPE_Q8_0 || op->src[1]->type != GGML_TYPE_F32) {
         return 0;
     }
 
@@ -4152,8 +4152,9 @@ static int ggml_metal_op_mul_mat_scale_silu(ggml_metal_op_t ctx, int idx) {
         return 0;
     }
 
-    const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_SCALE_SILU);
-    if (n_fuse <= 1) {
+    int n_fuse = 1;
+    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+    if (fusion == nullptr || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_MUL_MAT_SCALE_SILU) {
         return 0;
     }
 
@@ -4174,6 +4175,21 @@ static int ggml_metal_op_mul_mat_scale_silu(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
+    auto pipeline = use_mma
+        ? ggml_metal_library_get_pipeline_mul_mv_mma_scale_silu_auto(lib, op, write_scale)
+        : (use_pp1
+            ? ggml_metal_library_get_pipeline_mul_mv_q8_0_scale_silu(lib, op, write_scale)
+            : ggml_metal_library_get_pipeline_mul_mv_q8_0_mt_scale_silu(lib, op, write_scale));
+
+    if (!pipeline.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < pipeline.nsg * 32) {
+        return 0;
+    }
+
+    ctx->count_fusions(fusion);
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: %s to %s, %d nodes\n", __func__, ggml_op_name(ctx->node(idx)->op), ggml_op_name(ctx->node(idx + n_fuse - 1)->op), n_fuse);
+    }
+
     GGML_TENSOR_LOCALS( int32_t, ne0_, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0,  op->src[0], nb);
     GGML_TENSOR_LOCALS( int32_t, ne1_, op->src[1], ne);
@@ -4187,8 +4203,6 @@ static int ggml_metal_op_mul_mat_scale_silu(ggml_metal_op_t ctx, int idx) {
     const ggml_metal_buffer_id bid_sc = write_scale ? ggml_metal_get_buffer_id(sc) : bid_lo;
 
     if (use_mma) {
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_scale_silu_auto(lib, op, write_scale);
-
         ggml_metal_kargs_mul_mv_mma_scale_silu args = {
             /*.mv =*/ {
                 /*.ne00 =*/ ne0_0,
@@ -4232,10 +4246,6 @@ static int ggml_metal_op_mul_mat_scale_silu(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, (ne0_1 + rows0 - 1) / rows0, (ne1_1 + rows1 - 1) / rows1, ne1_2 * ne1_3, 32, pipeline.nsg, 1);
         return n_fuse;
     }
-
-    auto pipeline = use_pp1
-        ? ggml_metal_library_get_pipeline_mul_mv_q8_0_scale_silu(lib, op, write_scale)
-        : ggml_metal_library_get_pipeline_mul_mv_q8_0_mt_scale_silu(lib, op, write_scale);
 
     ggml_metal_kargs_mul_mv_scale_silu args = {
         /*.mv =*/ {
