@@ -44,6 +44,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_MUL_MAT_SCALE_SILU, // MUL_MAT + SCALE + [VIEW] + UNARY(silu)
+    GGML_METAL_FUSION_MUL_MAT_DSV4_HC_PRE, // MUL_MAT + [RESHAPE] + DSV4_HC_PRE(gated)
     GGML_METAL_FUSION_DSV4_HC_POST_SIGMOID, // UNARY(sigmoid) + SCALE + DSV4_HC_POST (nocomb)
     GGML_METAL_FUSION_SIGMOID_MUL,  // UNARY(sigmoid) + MUL
     GGML_METAL_FUSION_SIGMOID_MUL_ADD, // UNARY(sigmoid) + MUL + ADD (row-scalar gate)

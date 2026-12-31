@@ -1772,6 +1772,160 @@ struct test_hc_down_inject_scale_silu : public test_case {
     }
 };
 
+// MUL_MAT(Q8_0, F32) + [RESHAPE] + DSV4_HC_PRE(gated) fusion (HC up projection + gated pre-mix)
+struct test_hc_up_dsv4_hc_pre : public test_case {
+    const ggml_type wtype;
+    const int64_t   k;
+    const int64_t   n_embd;
+    const int64_t   n_tokens;
+    const float     scale;
+    const bool      gated;
+    const bool      gate_multi_use;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_hc_up_dsv4_hc_pre(
+            ggml_type wtype, int64_t k, int64_t n_embd, int64_t n_tokens,
+            float scale = 0.25f, bool gated = true, bool gate_multi_use = false)
+        : wtype(wtype), k(k), n_embd(n_embd), n_tokens(n_tokens),
+          scale(scale), gated(gated), gate_multi_use(gate_multi_use) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_DSV4_HC_PRE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(wtype, k, n_embd, n_tokens, scale, gated, gate_multi_use);
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        return is_htp_backend(backend) ? 5e-3 : 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t n_hc = 4;
+        verify.clear();
+
+        ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_set_name(lo, "lo");
+
+        ggml_tensor * mixed = nullptr;
+        ggml_tensor * gate  = nullptr;
+        if (gated) {
+            ggml_tensor * w_up = ggml_new_tensor_2d(ctx, wtype, k, n_embd * n_hc);
+            ggml_set_name(w_up, "w_up");
+            gate = ggml_mul_mat(ctx, w_up, lo);
+            ggml_set_name(gate, "gate");
+            ggml_tensor * gate_3d = ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens);
+            mixed = ggml_dsv4_hc_pre_gated(ctx, x, gate_3d, scale);
+        } else {
+            ggml_tensor * w_pre = ggml_new_tensor_2d(ctx, wtype, k, n_hc);
+            ggml_set_name(w_pre, "w_pre");
+            gate = ggml_mul_mat(ctx, w_pre, lo);
+            ggml_set_name(gate, "pre_w");
+            mixed = ggml_dsv4_hc_pre(ctx, x, gate);
+        }
+        ggml_set_name(mixed, "mixed");
+        verify.push_back(mixed);
+
+        ggml_tensor * out = mixed;
+        if (gate_multi_use) {
+            ggml_tensor * gate_use = ggml_scale(ctx, gate, 0.5f);
+            ggml_set_name(gate_use, "gate_use");
+            verify.push_back(gate_use);
+            out = ggml_concat(ctx, mixed, gate_use, 0);
+        }
+
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            init_tensor_uniform(t, -0.25f, 0.25f);
+        }
+    }
+};
+
+// Full build_hc_mix chain exercising back-to-back Stage A1 + Stage A2 fusion
+struct test_hc_mix_chain : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_hc_mix_chain(int64_t n_embd, int64_t n_tokens)
+        : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX_CHAIN";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_embd, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        return is_htp_backend(backend) ? 5e-3 : 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t n_hc = 4;
+        constexpr int64_t n_lo = 256;
+        verify.clear();
+
+        ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, n_hc, n_tokens);
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, n_hc);
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd * n_hc, n_lo + n_hc);
+        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, n_embd * n_hc);
+        ggml_set_name(x, "x");
+        ggml_set_name(w_norm, "w_norm");
+        ggml_set_name(w_down, "w_down");
+        ggml_set_name(w_up, "w_up");
+
+        ggml_tensor * xn    = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_norm);
+        ggml_tensor * xn_2d = ggml_reshape_2d(ctx, xn, n_embd * n_hc, n_tokens);
+        ggml_tensor * mm    = ggml_mul_mat(ctx, w_down, xn_2d);
+        ggml_tensor * sc    = ggml_scale(ctx, mm, 0.25f);
+        ggml_tensor * lo_v  = ggml_view_2d(ctx, sc, n_lo, n_tokens, sc->nb[1], 0);
+        ggml_tensor * lo    = ggml_silu(ctx, lo_v);
+        ggml_tensor * gate  = ggml_mul_mat(ctx, w_up, lo);
+        ggml_tensor * g3d   = ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens);
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, xn, g3d, 0.25f);
+        ggml_tensor * inj   = ggml_cont(ctx, ggml_view_2d(ctx, sc, n_hc, n_tokens, sc->nb[1], (size_t) n_lo * sizeof(float)));
+        ggml_tensor * out   = ggml_concat(ctx, mixed, inj, 0);
+
+        ggml_set_name(mixed, "mixed");
+        ggml_set_name(inj, "inject");
+        ggml_set_name(out, "out");
+        verify.push_back(mixed);
+        verify.push_back(inj);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            init_tensor_uniform(t, -0.25f, 0.25f);
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -4707,6 +4861,23 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int64_t n_tokens : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 2052, 0, 2048, n_tokens));
         test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 4100, 0, 4096, n_tokens));
+    }
+
+    // M3-A Stage A2: MUL_MAT(Q8_0) + [RESHAPE] + DSV4_HC_PRE(gated)
+    for (int64_t n_embd : { 96, 99, 256, 1027, 2048 }) {
+        for (int64_t n_tokens : { 1, 2, 3, 4, 8, 9, 16, 32 }) {
+            test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, n_embd, n_tokens, 0.25f));
+        }
+    }
+    // Different scale + negative fallbacks (ungated, multi-use gate)
+    for (int64_t n_tokens : { 1, 4, 8, 9 }) {
+        test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, 2048, n_tokens, 0.5f));
+        test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, 2048, n_tokens, 0.25f, false, false));
+        test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, 2048, n_tokens, 0.25f, true,  true));
+    }
+    // Combined A1 + A2 build_hc_mix chain
+    for (int64_t n_tokens : { 1, 4, 8, 9 }) {
+        test_cases.emplace_back(new test_hc_mix_chain(2048, n_tokens));
     }
 
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {

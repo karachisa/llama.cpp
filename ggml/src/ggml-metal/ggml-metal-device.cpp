@@ -40,6 +40,8 @@ enum ggml_metal_pipeline_hot_kind : uint8_t {
     GGML_METAL_HOT_MUL_MV_Q8_0_SCALE_SILU,
     GGML_METAL_HOT_MUL_MV_Q8_0_MT_SCALE_SILU,
     GGML_METAL_HOT_MUL_MV_MMA_SCALE_SILU,
+    GGML_METAL_HOT_MUL_MV_Q8_0_SGR_HC_PRE,
+    GGML_METAL_HOT_MUL_MV_MMA_HC_PRE,
     GGML_METAL_HOT_UNARY,
     GGML_METAL_HOT_BIN,
     GGML_METAL_HOT_NORM,
@@ -1504,6 +1506,57 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_scale
     return pipeline;
 }
 
+bool ggml_metal_mul_mat_mma_is_nsg1_nt4_rt1(const struct ggml_tensor * op) {
+    const ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
+    return tiling.nsg == 1 && tiling.nt == 4 && tiling.rt == 1;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_hc_pre(
+        ggml_metal_library_t lib, const ggml_tensor * op) {
+    const int ne00 = (int) op->src[0]->ne[0];
+
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1);
+    GGML_ASSERT(op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1);
+
+    const ggml_metal_pipeline_hot_key hot_key = {
+        (uint64_t) GGML_METAL_HOT_MUL_MV_MMA_HC_PRE |
+        ((uint64_t) (uint32_t) ne00 << 32),
+        0,
+        0,
+    };
+
+    ggml_metal_pipeline_with_params res;
+    if (ggml_metal_library_hot_get(lib, hot_key, &res)) {
+        return res;
+    }
+
+    char base[256];
+    char name[256];
+    snprintf(base, 256, "kernel_mul_mv_mma_q8_0_f32_hc_pre_nt4_rt1");
+    snprintf(name, 256, "%s_ne00=%d", base, ne00);
+
+    res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int32(cv, ne00, FC_MUL_MV_MMA + 4);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nsg  = 1;
+    res.smem = 0;
+    res.nr0  = GGML_METAL_MMA_TILE;
+    res.nr1  = GGML_METAL_MMA_TILE;
+
+    ggml_metal_library_hot_put(lib, hot_key, res);
+
+    return res;
+}
+
 // matrix loads require 16-byte aligned addresses for float and 8-byte aligned addresses for half and bfloat
 // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
 static bool ggml_metal_mul_mm_is_aligned(const ggml_tensor * t) {
@@ -1874,6 +1927,52 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_scal
     res.nr1  = 1;
     res.nsg  = nsg;
     res.smem = smem;
+
+    ggml_metal_library_hot_put(lib, hot_key, res);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_sgr_hc_pre(
+        ggml_metal_library_t lib, const ggml_tensor * op, int32_t n_embd) {
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1);
+    GGML_ASSERT(op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1);
+
+    const int nsg = n_embd >= 256 ? 2 : 1;
+
+    const ggml_metal_pipeline_hot_key hot_key = {
+        (uint64_t) GGML_METAL_HOT_MUL_MV_Q8_0_SGR_HC_PRE |
+        ((uint64_t) (uint8_t) nsg << 8),
+        0,
+        0,
+    };
+
+    ggml_metal_pipeline_with_params res;
+    if (ggml_metal_library_hot_get(lib, hot_key, &res)) {
+        return res;
+    }
+
+    char base[256];
+    char name[256];
+    snprintf(base, 256, "kernel_mul_mv_q8_0_f32_sgr_hc_pre");
+    snprintf(name, 256, "%s_nsg=%d", base, nsg);
+
+    res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) nsg, FC_MUL_MV + 0);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = nsg;
+    res.nr1  = 1;
+    res.nsg  = nsg;
+    res.smem = 0;
 
     ggml_metal_library_hot_put(lib, hot_key, res);
 

@@ -654,6 +654,28 @@ typedef struct {
 } ggml_metal_kargs_mul_mv_mma_scale_silu;
 
 typedef struct {
+    ggml_metal_kargs_mul_mv mv;
+    uint64_t nb_x0;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_d0;
+    uint64_t nb_d1;
+    int32_t  n_embd;
+    float    hc_scale;
+} ggml_metal_kargs_mul_mv_hc_pre;
+
+typedef struct {
+    ggml_metal_kargs_mul_mv_ext mv;
+    uint64_t nb_x0;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_d0;
+    uint64_t nb_d1;
+    int32_t  n_embd;
+    float    hc_scale;
+} ggml_metal_kargs_mul_mv_mma_hc_pre;
+
+typedef struct {
     int32_t  ne10;
     int32_t  ne11;  // n_expert_used (bcast)
     uint64_t nb11;
