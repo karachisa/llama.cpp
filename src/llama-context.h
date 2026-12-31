@@ -164,6 +164,11 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
+    int32_t process_mtp_unroll(
+              const llama_batch_ext & batch_inp,
+        const llama_mtp_unroll_params & params,
+              llama_mtp_unroll_out & out);
+
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 

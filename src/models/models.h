@@ -3262,6 +3262,24 @@ struct llama_model_qwen4exp : public llama_model_base {
     // if false, the derived model does not use the LM head and builds its own output
     virtual bool has_lm_head() const { return true; }
 
+    // per-step QSA tensor bundle used by both single-step and unrolled MTP graphs
+    struct kpool_step_view {
+        ggml_tensor * k_idxs        = nullptr; // I64 [n_tok]
+        ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]
+        ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]
+        ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tok]
+        ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tok]
+        ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]
+        ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]
+        ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]
+        ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]
+        uint32_t kpool   = 0;
+        uint32_t n_new   = 0;
+        uint32_t n_sel   = 0;
+        uint32_t n_kv    = 0;
+        uint32_t n_group = 0;
+    };
+
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     protected:
@@ -3299,9 +3317,35 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        ggml_tensor * build_layer_attn_step(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+         const kpool_step_view * kp,
+                    ggml_tensor * attn_k_idxs,
+                    ggml_tensor * attn_v_idxs,
+                    ggml_tensor * k_rot,
+                    ggml_tensor * v_rot,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il);
+
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                    ggml_tensor * sel,
+                    ggml_tensor * sel_rows,
+                        int64_t   n_sel,
+                          float   kq_scale,
+                            int   il);
+
+        ggml_tensor * build_attn_qsa_step(
+     const llama_kv_cache_context * mctx_cur,
+                    ggml_tensor * attn_k_idxs,
+                    ggml_tensor * attn_v_idxs,
+                    ggml_tensor * k_rot,
+                    ggml_tensor * v_rot,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
@@ -3328,6 +3372,14 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor ** sel_rows,
                             int   il);
 
+        ggml_tensor * build_qsa_sel_step(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+         const kpool_step_view & kp,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                    ggml_tensor ** sel_rows,
+                            int   il);
+
         ggml_tensor * build_qsa_sel_no_mem(
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
@@ -3336,6 +3388,14 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         ggml_tensor * build_qsa_mask(
           llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * pooled,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                    ggml_tensor ** sel_rows,
+                            int   il);
+
+        ggml_tensor * build_qsa_mask_step(
+         const kpool_step_view & kp,
                     ggml_tensor * pooled,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
@@ -3389,6 +3449,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     // MTP draft head: one QSA block after the trunk, fed by the trunk's hc-wide residual
     struct graph_mtp : public graph {
         graph_mtp(const llm_graph_params & params);
+        void build_unrolled(const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

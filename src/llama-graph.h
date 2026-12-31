@@ -886,6 +886,28 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+struct llm_mtp_unroll_cfg {
+    uint32_t n_steps     = 0; // K >= 2 when enabled, 0 when disabled
+    uint32_t n_seq       = 0; // active drafting sequences
+    uint32_t n_keep      = 0; // deferred catch-up tokens per sequence (>= 0)
+    uint32_t n_step0_tok = 0; // n_seq * (n_keep + 1)
+
+    bool enabled() const {
+        return n_steps >= 2;
+    }
+
+    bool operator==(const llm_mtp_unroll_cfg & other) const {
+        return n_steps     == other.n_steps &&
+               n_seq       == other.n_seq &&
+               n_keep      == other.n_keep &&
+               n_step0_tok == other.n_step0_tok;
+    }
+
+    bool operator!=(const llm_mtp_unroll_cfg & other) const {
+        return !(*this == other);
+    }
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -929,6 +951,8 @@ struct llm_graph_params {
 
     uint32_t n_outputs;
 
+    llm_mtp_unroll_cfg mtp_unroll;
+
     llm_graph_cb cb;
 
     llm_graph_result * res;
@@ -971,6 +995,10 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        if (mtp_unroll != other.mtp_unroll) {
             return false;
         }
 
@@ -1032,6 +1060,7 @@ public:
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_mtp_tok_ids() const { return t_mtp_tok_ids; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1074,6 +1103,7 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_mtp_tok_ids = nullptr; // I32 [n_seq, n_steps] packed greedy draft token ids for unrolled MTP
 
     std::vector<ggml_tensor *> t_layer_inp;
 

@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -2257,6 +2258,280 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     return res;
 }
 
+int32_t llama_context::process_mtp_unroll(
+        const llama_batch_ext & batch_inp,
+        const llama_mtp_unroll_params & params,
+        llama_mtp_unroll_out & out) {
+    // Kill switch (guaranteed before any KV/memory mutation).
+    static const bool unroll_disabled = []() {
+        const char * env = getenv("LLAMA_MTP_UNROLL_DISABLE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (unroll_disabled) {
+        return -1;
+    }
+
+    if (out.tok_ids == nullptr) {
+        return -1;
+    }
+    if (model.arch != LLM_ARCH_QWEN4EXP || model.hparams.n_layer_nextn != 1) {
+        return -1;
+    }
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !cparams.flash_attn || !cparams.causal_attn) {
+        return -1;
+    }
+    if (!supports_state_row()) {
+        return -1;
+    }
+    if (params.n_steps < 2 || params.n_seq < 1 || params.n_keep < 0) {
+        return -1;
+    }
+
+    const uint32_t n_steps     = (uint32_t) params.n_steps;
+    const uint32_t n_seq       = (uint32_t) params.n_seq;
+    const uint32_t n_keep      = (uint32_t) params.n_keep;
+    const uint32_t seq_len     = n_keep + n_steps;
+    const uint32_t n_step0_tok = n_seq * (n_keep + 1);
+    const uint32_t n_expected  = n_seq * seq_len;
+
+    if (params.n_step0_tok != (int32_t) n_step0_tok) {
+        return -1;
+    }
+    if (batch_inp.tokens.size() != (size_t) n_expected) {
+        return -1;
+    }
+    if (n_expected > cparams.n_batch || n_expected > cparams.n_ubatch) {
+        return -1;
+    }
+
+    // Validate exact token layout, single seq_id per token, dev state rows, contiguous positions,
+    // and output=true ONLY on each sequence's seed token.
+    std::vector<llama_seq_id> expected_seqs(n_seq, -1);
+    for (uint32_t q = 0; q < n_seq; ++q) {
+        for (uint32_t t = 0; t < seq_len; ++t) {
+            const auto & tok = batch_inp.tokens[(size_t) q * seq_len + t];
+            if (tok.id == LLAMA_TOKEN_NULL || tok.embd_row >= 0 || tok.state_row < 0) {
+                return -1;
+            }
+            if (tok.seq_ids.size() != 1) {
+                return -1;
+            }
+            const llama_seq_id seq_id = *tok.seq_ids.begin();
+            if (t == 0) {
+                expected_seqs[q] = seq_id;
+                for (uint32_t q2 = 0; q2 < q; ++q2) {
+                    if (expected_seqs[q2] == expected_seqs[q]) {
+                        return -1;
+                    }
+                }
+            } else {
+                if (seq_id != expected_seqs[q]) {
+                    return -1;
+                }
+                const auto & prev = batch_inp.tokens[(size_t) q * seq_len + t - 1];
+                if (tok.pos[0] != prev.pos[0] + 1) {
+                    return -1;
+                }
+            }
+            const bool want_out = (t == n_keep);
+            if (tok.output != want_out) {
+                return -1;
+            }
+        }
+    }
+
+    if (!balloc->init(batch_inp, model.vocab, false)) {
+        return -1;
+    }
+    if (balloc->get_n_tokens() != n_expected || balloc->get_n_outputs() != n_seq) {
+        return -1;
+    }
+
+    if (!embd_seq.empty() || !embd_span.empty()) {
+        synchronize();
+    }
+    embd_seq.clear();
+    embd_span.clear();
+
+    if (t_compute_start_us == 0) {
+        t_compute_start_us = ggml_time_us();
+    }
+    n_queued_tokens += n_expected;
+
+    output_swaps.clear();
+    embd_batch_idxs.clear();
+
+    sched_reserve();
+
+    bool did_optimize = false;
+    memory_update(false);
+
+    llama_memory_context_ptr mctx;
+    while (true) {
+        mctx = memory->init_batch(*balloc, cparams.n_ubatch, false);
+        if (!mctx) {
+            return -2;
+        }
+        switch (mctx->get_status()) {
+            case LLAMA_MEMORY_STATUS_SUCCESS:
+                break;
+            case LLAMA_MEMORY_STATUS_NO_UPDATE:
+                return -2;
+            case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
+                if (!did_optimize) {
+                    did_optimize = true;
+                    if (memory_update(true)) {
+                        continue;
+                    }
+                }
+                return 1; // KV full before mutation; retryable
+            case LLAMA_MEMORY_STATUS_FAILED_COMPUTE:
+                return -2;
+        }
+        break;
+    }
+
+    // Verify BEFORE mctx->apply() that memory produced exactly ONE complete ubatch
+    // with all reserved tokens and meets all QSA unroll safety constraints.
+    auto * mctx_hyb = dynamic_cast<llama_memory_hybrid_idx_context *>(mctx.get());
+    if (mctx_hyb == nullptr || !mctx_hyb->has_single_ubatch()) {
+        return -1;
+    }
+
+    const auto & ubatch = mctx_hyb->get_ubatch();
+    if (!mctx_hyb->can_kpool_unroll(n_steps, n_seq, n_keep, ubatch)) {
+        return -1;
+    }
+
+    // Verify ubatch sequence order matches caller's sequence order (so tok_ids[step*n_seq + q] matches).
+    for (uint32_t q = 0; q < n_seq; ++q) {
+        if (ubatch.seq_id[q * seq_len][0] != expected_seqs[q]) {
+            return -1;
+        }
+    }
+
+    // Synchronize target's h_nextn write event before reading state_src in step 0.
+    llama_context * state_src     = cparams.ctx_state_src;
+    ggml_backend_t  state_backend = state_src ? backend_from_dev(state_src->h_nextn_dev_dev) : nullptr;
+    if (state_src) {
+        if (state_src->ev_h_nextn_written_recorded) {
+            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+        } else {
+            state_src->synchronize();
+        }
+    }
+
+    // Mutate KV/memory metadata for the single reserved ubatch.
+    if (!mctx_hyb->apply()) {
+        LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+        return -3;
+    }
+
+    auto cleanup_applied = [&]() {
+        llama_pos pos_min[LLAMA_MAX_SEQ];
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            pos_min[s] = std::numeric_limits<llama_pos>::max();
+        }
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const auto & seq_id = ubatch.seq_id[i][0];
+            pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+        }
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                continue;
+            }
+            memory->seq_rm(s, pos_min[s], -1);
+        }
+    };
+
+    if (!mctx_hyb->kpool_build_unroll(n_steps, n_seq, n_keep, ubatch)) {
+        cleanup_applied();
+        return -3;
+    }
+
+    // Keep n_outputs == n_seq (1 output per sequence, matching n_outputs_max_per_seq).
+    this->n_outputs = n_seq;
+    std::fill(output_ids.begin(), output_ids.end(), -1);
+
+    auto * res = get_gf_res_prev();
+    auto * gf  = res->get_gf();
+
+    auto gparams = graph_params(res, ubatch, mctx_hyb, LLM_GRAPH_TYPE_DECODER_MTP);
+    gparams.mtp_unroll = { n_steps, n_seq, n_keep, n_step0_tok };
+
+    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+        n_reused++;
+    } else {
+        gf_res_prev_active = nullptr;
+        res->reset();
+
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+        try {
+            gf = model.build_graph(gparams);
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: failed to build unrolled MTP graph: %s\n", __func__, err.what());
+            gf = nullptr;
+        }
+
+        if (!gf) {
+            cleanup_applied();
+            return -3;
+        }
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate unrolled MTP graph\n", __func__);
+            if (moe_cache) {
+                moe_cache->borrow_invalidate();
+            }
+            cleanup_applied();
+            return -2;
+        }
+
+        gf_res_prev_active = res;
+    }
+
+    res->set_inputs(&ubatch);
+
+    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: failed to compute unrolled MTP graph, status: %d\n", __func__, status);
+        cleanup_applied();
+        ggml_backend_sched_synchronize(sched.get());
+        switch (status) {
+            case GGML_STATUS_ABORTED:      return  2;
+            case GGML_STATUS_ALLOC_FAILED: return -2;
+            case GGML_STATUS_FAILED:       return -3;
+            case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+        }
+    }
+
+    ggml_tensor * t_tok_ids = res->get_mtp_tok_ids();
+    GGML_ASSERT(t_tok_ids != nullptr && t_tok_ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_nelements(t_tok_ids) == (int64_t) n_steps * n_seq);
+
+    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_tok_ids);
+    GGML_ASSERT(backend_res != nullptr);
+    ggml_backend_tensor_get_async(backend_res, t_tok_ids, out.tok_ids, 0, (size_t) n_steps * n_seq * sizeof(llama_token));
+
+    if (state_src) {
+        if (state_backend) {
+            ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
+            state_src->ev_h_nextn_read_recorded = true;
+        }
+    }
+
+    // Advance mctx so llama_memory_hybrid_idx clears mem_idx_stale after the successful batch.
+    while (mctx_hyb->next()) {
+    }
+
+    // Mandatory sync before returning because Metal defers pending_gets until synchronize().
+    ggml_backend_sched_synchronize(sched.get());
+
+    return 0;
+}
+
 int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -3514,6 +3789,7 @@ llm_graph_params llama_context::graph_params(
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
+        /*.mtp_unroll  =*/ {},
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
@@ -5694,6 +5970,17 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
         case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
     }
     return -1;
+}
+
+int32_t llama_process_mtp_unroll(
+        llama_context * ctx,
+        llama_batch_ext * batch,
+        const llama_mtp_unroll_params * params,
+        llama_mtp_unroll_out * out) {
+    if (ctx == nullptr || batch == nullptr || params == nullptr || out == nullptr) {
+        return -1;
+    }
+    return ctx->process_mtp_unroll(*batch, *params, *out);
 }
 
 //

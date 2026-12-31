@@ -1127,6 +1127,33 @@ extern "C" {
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
 
+    struct llama_mtp_unroll_params {
+        int32_t n_steps;     // number of draft steps K to unroll (>= 2)
+        int32_t n_seq;       // number of active drafting sequences (>= 1)
+        int32_t n_keep;      // identical deferred catch-up tokens per sequence (>= 0)
+        int32_t n_step0_tok; // n_seq * (n_keep + 1)
+    };
+
+    struct llama_mtp_unroll_out {
+        llama_token * tok_ids; // caller buffer [n_steps * n_seq], layout tok_ids[step * n_seq + seq]
+    };
+
+    // Unrolled greedy multi-step MTP drafting for qwen4exp (1 NextN layer).
+    // batch must contain n_seq equal-length sequences laid out as:
+    //   [catchup(n_keep), seed(pos0), dummy(pos0+1)..dummy(pos0+K-1)] per sequence,
+    //   with output=true ONLY on each sequence's seed token.
+    // Returns:
+    //    0: success (tok_ids filled and backend synchronized)
+    //    1: KV cache full (before memory mutation; retryable)
+    //    2: aborted (after memory mutation; do not fall back to single-step loop)
+    //   -1: ineligible / unsupported (guaranteed before memory mutation; safe to fall back)
+    //  <-1: fatal error (do not fall back to single-step loop)
+    LLAMA_API int32_t llama_process_mtp_unroll(
+                                struct llama_context * ctx,
+                              struct llama_batch_ext * batch,
+              const struct llama_mtp_unroll_params * params,
+                       struct llama_mtp_unroll_out * out);
+
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)
     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)

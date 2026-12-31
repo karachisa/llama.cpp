@@ -220,6 +220,40 @@ public:
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
 
+    // Unrolled multi-step MTP support (single complete ubatch with equal-length independent sequences).
+    bool has_single_ubatch() const;
+
+    // Pre-apply eligibility check: verifies by_order mode, matching KV cache geometry, single ubatch,
+    // independent non-shared sequence slots, and conservative non-rep padding headroom.
+    bool can_kpool_unroll(uint32_t n_steps, uint32_t n_seq, uint32_t n_keep, const llama_ubatch & ubatch) const;
+
+    // Build per-step k-pool plan after apply(). Returns false if insufficient safe non-rep pad cells exist.
+    bool kpool_build_unroll(uint32_t n_steps, uint32_t n_seq, uint32_t n_keep, const llama_ubatch & ubatch);
+
+    uint32_t get_n_kpool_new_step(uint32_t step) const;
+
+    // Fill per-step k-pool tensors using the plan from kpool_build_unroll().
+    // Index space contract:
+    //   - pool_cells, new_pool_idxs, new_pool_rep: global physical cells (strm * kv_size + cell)
+    //   - pool_idxs, tail_idxs: stream-local cells (sentinel = n_kv)
+    void set_input_kpool_step(
+            uint32_t step,
+            ggml_tensor * pool_cells,
+            ggml_tensor * pool_idxs,
+            ggml_tensor * pool_mask,
+            ggml_tensor * tail_idxs,
+            ggml_tensor * new_pool_idxs,
+            ggml_tensor * new_pool_rep,
+            ggml_tensor * new_pool_pos,
+            const llama_ubatch * ubatch) const;
+
+    // Fill per-step attention k_idxs / v_idxs (global physical cells; requires non-transposed V cache).
+    void set_input_attn_idxs_step(
+            uint32_t step,
+            ggml_tensor * k_idxs,
+            ggml_tensor * v_idxs,
+            const llama_ubatch * ubatch) const;
+
 private:
     llama_memory_hybrid_idx * mem = nullptr;
 
