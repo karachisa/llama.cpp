@@ -4772,6 +4772,58 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1100, 33000, 1, 1 }, 16));  // small k: unfused fallback
 
+    // QSA ReLU-sparse, all-equal, non-multiple-of-4, and special-float edge cases
+    struct test_top_k_sparse : public test_top_k {
+        int mode; // 0 = relu_sparse (70% 0, 15% -inf, 15% pos), 1 = relu_few_pos (threshold=0), 2 = all_equal (3.14f), 3 = special floats
+        test_top_k_sparse(std::array<int64_t, 4> ne, int k, int mode)
+            : test_top_k(GGML_TYPE_F32, ne, k, true), mode(mode) {}
+        std::string vars() override {
+            return test_top_k::vars() + ",sparse_mode=" + std::to_string(mode);
+        }
+        void initialize_tensors(ggml_context * ctx) override {
+            std::mt19937 rng(42);
+            std::uniform_real_distribution<float> p01(0.0f, 1.0f);
+            std::uniform_real_distribution<float> up(0.001f, 20.0f);
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+                const int64_t cols = t->ne[0];
+                std::vector<float> data(cols);
+                for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                    if (mode == 0) {
+                        for (int64_t i = 0; i < cols; ++i) {
+                            float p = p01(rng);
+                            data[i] = p < 0.70f ? 0.0f : (p < 0.85f ? -INFINITY : up(rng));
+                        }
+                    } else if (mode == 1) {
+                        for (int64_t i = 0; i < cols; ++i) {
+                            float p = p01(rng);
+                            data[i] = p < 0.78f ? 0.0f : (p < 0.98f ? -INFINITY : up(rng));
+                        }
+                    } else if (mode == 2) {
+                        std::fill(data.begin(), data.end(), 3.14f);
+                    } else {
+                        std::fill(data.begin(), data.end(), -0.0f);
+                        if (cols > 200) {
+                            data[10]  = +0.0f;
+                            data[50]  = +0.0f;
+                            data[100] = -INFINITY;
+                            data[120] = +INFINITY;
+                            data[140] = 1e-40f;
+                            data[160] = -1e-40f;
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], cols * sizeof(float));
+                }
+            }
+        }
+    };
+    test_cases.emplace_back(new test_top_k_sparse({ 16576, 8, 1, 1 }, 512, 0));
+    test_cases.emplace_back(new test_top_k_sparse({ 16576, 8, 1, 1 }, 512, 1));
+    test_cases.emplace_back(new test_top_k_sparse({ 16577, 8, 1, 1 }, 512, 1)); // odd tail + overflow ties
+    test_cases.emplace_back(new test_top_k_sparse({ 16576, 4, 1, 1 }, 512, 2)); // all-equal non-zero
+    test_cases.emplace_back(new test_top_k_sparse({ 16576, 4, 1, 1 },   1, 1)); // top_k == 1
+    test_cases.emplace_back(new test_top_k_sparse({  1024, 4, 1, 1 }, 1024, 0)); // top_k == ncols
+    test_cases.emplace_back(new test_top_k_sparse({  2049, 4, 1, 1 },  16, 3)); // +-0.0, +-inf, denorm
+
 
     // exhaustive top_k tests
     //for (int i = 1; i < 9999; ++i) {

@@ -434,6 +434,7 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 
 constant short FC_lightning_indexer_nh      [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
 constant bool  FC_lightning_indexer_has_idx [[function_constant(FC_LIGHTNING_INDEXER + 1)]];
+constant short FC_lightning_indexer_nbptg   [[function_constant(FC_LIGHTNING_INDEXER + 2)]];
 
 template<
     typename kd4x4_t,
@@ -456,7 +457,7 @@ kernel void kernel_lightning_indexer(
     constexpr short NHPTG = OP_LIGHTNING_INDEXER_NHPTG;
     constexpr short NKPSG = OP_LIGHTNING_INDEXER_NKPSG;
     constexpr short NSG   = OP_LIGHTNING_INDEXER_NSG;
-    constexpr short NBPTG = OP_LIGHTNING_INDEXER_NBPTG;
+    const     short NBPTG = FC_lightning_indexer_nbptg;
 
     constexpr short DK4  = DK/4;
     constexpr short DK8  = DK/8;
@@ -677,3 +678,241 @@ template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
 template [[host_name("kernel_lightning_indexer_f8_e4m3")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_f8_e4m3, 2, dequantize_f8_e4m3>;
+
+#ifdef GGML_METAL_HAS_TENSOR
+// Metal 4 NAX tensor-ops specialization for NH == 4 prefill (n_batch >= 16).
+// Uses cooperative_tensor output with aliased sq/ss threadgroup storage to stay
+// at 20 KiB shmem (dequantized K path) or 8 KiB shmem (contiguous F16 direct path)
+// while preserving exact head-wise ReLU -> * weight -> sum accumulation order.
+template<
+    typename kd4x4_t,
+    short nl_k,
+    void (*deq_k)(device const kd4x4_t *, short, thread half4x4 &)>
+kernel void kernel_lightning_indexer_nax(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        device const char * idx,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+
+    constexpr short DK     = OP_LIGHTNING_INDEXER_DK;
+    constexpr short DK4    = DK/4;
+    constexpr short DK16   = DK/16;
+    constexpr short Q_ROWS = OP_LIGHTNING_INDEXER_NAX_QROWS;
+    constexpr short NK     = OP_LIGHTNING_INDEXER_NAX_NK;
+    constexpr short NSG    = OP_LIGHTNING_INDEXER_NAX_NSG;
+    constexpr short NBPTG  = OP_LIGHTNING_INDEXER_NAX_NBPTG;
+    constexpr short NTG    = 32*NSG;
+    constexpr short BSTEP  = Q_ROWS/4;
+
+    const int i_stream  = tgpig.z;
+    const int i_kv_0    = tgpig.x*NK;
+    const int i_batch_0 = tgpig.y*NBPTG;
+    const int n_batch   = min((int) NBPTG, args.n_batch - i_batch_0);
+
+    threadgroup half sk[NK * DK];
+    threadgroup half4x4 * sk4x4 = (threadgroup half4x4 *) sk;
+
+    for (short i = tiitg; i < NK*DK16; i += NTG) {
+        const short ik  = i/DK16;
+        const short i16 = i%DK16;
+        half4x4 tmp;
+        const int ik_abs = i_kv_0 + ik;
+        if (ik_abs < args.n_kv) {
+            int row = ik_abs;
+            if (FC_lightning_indexer_has_idx) {
+                row = *(device const int32_t *) (idx + (uint64_t) ik_abs * args.nbi0);
+            }
+            if (!FC_lightning_indexer_has_idx || (row >= 0 && row < args.n_k_rows)) {
+                device const kd4x4_t * kr = (device const kd4x4_t *) (k + (uint64_t) row * args.nbk2 + (uint64_t) i_stream * args.nbk3);
+                deq_k(kr + i16/nl_k, i16%nl_k, tmp);
+            } else {
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    tmp[j] = half4(0.0h);
+                }
+            }
+        } else {
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                tmp[j] = half4(0.0h);
+            }
+        }
+        sk4x4[i] = tmp;
+    }
+
+    constexpr int SQ_BYTES = (int) (Q_ROWS * DK * sizeof(half));
+    constexpr int SS_BYTES = (int) (Q_ROWS * NK * sizeof(float));
+    constexpr int BUF_BYTES = (SQ_BYTES > SS_BYTES) ? SQ_BYTES : SS_BYTES;
+    threadgroup float buf[BUF_BYTES / sizeof(float)];
+    threadgroup half  * sq  = (threadgroup half  *) buf;
+    threadgroup half4 * sq4 = (threadgroup half4 *) buf;
+    threadgroup float * ss  = buf;
+
+    auto tk = tensor(sk, dextents<int32_t, 2>(DK, NK));
+    auto tq = tensor(sq, dextents<int32_t, 2>(DK, Q_ROWS));
+    auto ts = tensor(ss, dextents<int32_t, 2>(NK, Q_ROWS));
+
+    matmul2d<
+        matmul2d_descriptor(Q_ROWS, NK, DK, false, true, false, matmul2d_descriptor::mode::multiply),
+        execution_simdgroups<NSG>> mm_qk;
+    auto co = mm_qk.template get_destination_cooperative_tensor<decltype(tq), decltype(tk), float>();
+
+    for (short ib = 0; ib < n_batch; ib += BSTEP) {
+        const short n_tok = min(BSTEP, (short) (n_batch - ib));
+        for (short i = tiitg; i < Q_ROWS*DK4; i += NTG) {
+            const short ir = i/DK4;
+            const short i4 = i%DK4;
+            const short tb = ir >> 2;
+            const short ih = ir & 3;
+            if (tb < n_tok) {
+                const int i_b = i_batch_0 + ib + tb;
+                device const float4 * q4 = (device const float4 *) (q + (uint64_t) i_b*args.nbq2 + (uint64_t) ih*args.nbq1 + (uint64_t) i_stream*args.nbq3);
+                sq4[i] = half4(q4[i4]);
+            } else {
+                sq4[i] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        mm_qk.run(tq, tk, co);
+        // Ensure all threads finish reading sq before aliasing it as ss.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        co.store(ts);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int idx_o = tiitg; idx_o < BSTEP*NK; idx_o += NTG) {
+            const short tb   = idx_o / NK;
+            const short ik_l = idx_o % NK;
+            const int   ik   = i_kv_0 + ik_l;
+            if (tb < n_tok && ik < args.n_kv) {
+                const int i_b = i_batch_0 + ib + tb;
+                const float4 wv = *(device const float4 *) (w + (uint64_t) i_b*args.nbw1 + (uint64_t) i_stream*args.nbw3);
+                const short rbase = tb * 4;
+                const float score = max(ss[(rbase + 0)*NK + ik_l], 0.0f)*wv.x
+                                  + max(ss[(rbase + 1)*NK + ik_l], 0.0f)*wv.y
+                                  + max(ss[(rbase + 2)*NK + ik_l], 0.0f)*wv.z
+                                  + max(ss[(rbase + 3)*NK + ik_l], 0.0f)*wv.w;
+                device const half  * pm = (device const half  *) (m   + (uint64_t) i_b*args.nbm1 + (uint64_t) (i_stream % args.mask_ne3)*args.nbm3);
+                device       float * pd = (device       float *) (dst + (uint64_t) i_b*args.nb1  + (uint64_t) i_stream*args.nb3);
+                pd[ik] = score + (float) pm[ik];
+            }
+        }
+        if (ib + BSTEP < n_batch) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+typedef decltype(kernel_lightning_indexer_nax<half4x4, 1, dequantize_f16>) kernel_lightning_indexer_nax_t;
+
+template [[host_name("kernel_lightning_indexer_nax_f32")]]     kernel kernel_lightning_indexer_nax_t kernel_lightning_indexer_nax<float4x4,      1, dequantize_f32>;
+template [[host_name("kernel_lightning_indexer_nax_f16")]]     kernel kernel_lightning_indexer_nax_t kernel_lightning_indexer_nax<half4x4,       1, dequantize_f16>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_lightning_indexer_nax_bf16")]]    kernel kernel_lightning_indexer_nax_t kernel_lightning_indexer_nax<bfloat4x4,     1, dequantize_bf16>;
+#endif
+template [[host_name("kernel_lightning_indexer_nax_q4_0")]]    kernel kernel_lightning_indexer_nax_t kernel_lightning_indexer_nax<block_q4_0,    2, dequantize_q4_0>;
+template [[host_name("kernel_lightning_indexer_nax_q4_1")]]    kernel kernel_lightning_indexer_nax_t kernel_lightning_indexer_nax<block_q4_1,    2, dequantize_q4_1>;
+template [[host_name("kernel_lightning_indexer_nax_q5_0")]]    kernel kernel_lightning_indexer_nax_t kernel_lightning_indexer_nax<block_q5_0,    2, dequantize_q5_0>;
+template [[host_name("kernel_lightning_indexer_nax_q5_1")]]    kernel kernel_lightning_indexer_nax_t kernel_lightning_indexer_nax<block_q5_1,    2, dequantize_q5_1>;
+template [[host_name("kernel_lightning_indexer_nax_q8_0")]]    kernel kernel_lightning_indexer_nax_t kernel_lightning_indexer_nax<block_q8_0,    2, dequantize_q8_0>;
+template [[host_name("kernel_lightning_indexer_nax_f8_e4m3")]] kernel kernel_lightning_indexer_nax_t kernel_lightning_indexer_nax<block_f8_e4m3, 2, dequantize_f8_e4m3>;
+
+// Direct device-tensor F16 K path (no sk staging, 8 KiB shmem, NK=128, NSG=4).
+kernel void kernel_lightning_indexer_nax_f16_direct(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        device const char * idx,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    (void) idx;
+
+    constexpr short DK     = OP_LIGHTNING_INDEXER_DK;
+    constexpr short DK4    = DK/4;
+    constexpr short Q_ROWS = OP_LIGHTNING_INDEXER_NAX_QROWS;
+    constexpr short NK     = OP_LIGHTNING_INDEXER_NAX_F16_NK;
+    constexpr short NSG    = OP_LIGHTNING_INDEXER_NAX_F16_NSG;
+    constexpr short NBPTG  = OP_LIGHTNING_INDEXER_NAX_F16_NBPTG;
+    constexpr short NTG    = 32*NSG;
+    constexpr short BSTEP  = Q_ROWS/4;
+
+    const int i_stream  = tgpig.z;
+    const int i_kv_0    = tgpig.x*NK;
+    const int i_batch_0 = tgpig.y*NBPTG;
+    const int n_batch   = min((int) NBPTG, args.n_batch - i_batch_0);
+
+    const int k_stride = (int) (args.nbk2 / sizeof(half));
+    auto tk = tensor((device half *) (k + (uint64_t) i_kv_0*args.nbk2 + (uint64_t) i_stream*args.nbk3),
+                     dextents<int32_t, 2>(DK, min((int) NK, args.n_kv - i_kv_0)),
+                     array<int, 2>({1, k_stride}));
+
+    constexpr int SQ_BYTES = (int) (Q_ROWS * DK * sizeof(half));
+    constexpr int SS_BYTES = (int) (Q_ROWS * NK * sizeof(float));
+    constexpr int BUF_BYTES = (SQ_BYTES > SS_BYTES) ? SQ_BYTES : SS_BYTES;
+    threadgroup float buf[BUF_BYTES / sizeof(float)];
+    threadgroup half  * sq  = (threadgroup half  *) buf;
+    threadgroup half4 * sq4 = (threadgroup half4 *) buf;
+    threadgroup float * ss  = buf;
+
+    auto tq = tensor(sq, dextents<int32_t, 2>(DK, Q_ROWS));
+    auto ts = tensor(ss, dextents<int32_t, 2>(NK, Q_ROWS));
+
+    matmul2d<
+        matmul2d_descriptor(Q_ROWS, NK, DK, false, true, false, matmul2d_descriptor::mode::multiply),
+        execution_simdgroups<NSG>> mm_qk;
+    auto co = mm_qk.template get_destination_cooperative_tensor<decltype(tq), decltype(tk), float>();
+
+    for (short ib = 0; ib < n_batch; ib += BSTEP) {
+        const short n_tok = min(BSTEP, (short) (n_batch - ib));
+        for (short i = tiitg; i < Q_ROWS*DK4; i += NTG) {
+            const short ir = i/DK4;
+            const short i4 = i%DK4;
+            const short tb = ir >> 2;
+            const short ih = ir & 3;
+            if (tb < n_tok) {
+                const int i_b = i_batch_0 + ib + tb;
+                device const float4 * q4 = (device const float4 *) (q + (uint64_t) i_b*args.nbq2 + (uint64_t) ih*args.nbq1 + (uint64_t) i_stream*args.nbq3);
+                sq4[i] = half4(q4[i4]);
+            } else {
+                sq4[i] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        mm_qk.run(tq, tk, co);
+        // Ensure all threads finish reading sq before aliasing it as ss.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        co.store(ts);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int idx_o = tiitg; idx_o < BSTEP*NK; idx_o += NTG) {
+            const short tb   = idx_o / NK;
+            const short ik_l = idx_o % NK;
+            const int   ik   = i_kv_0 + ik_l;
+            if (tb < n_tok && ik < args.n_kv) {
+                const int i_b = i_batch_0 + ib + tb;
+                const float4 wv = *(device const float4 *) (w + (uint64_t) i_b*args.nbw1 + (uint64_t) i_stream*args.nbw3);
+                const short rbase = tb * 4;
+                const float score = max(ss[(rbase + 0)*NK + ik_l], 0.0f)*wv.x
+                                  + max(ss[(rbase + 1)*NK + ik_l], 0.0f)*wv.y
+                                  + max(ss[(rbase + 2)*NK + ik_l], 0.0f)*wv.z
+                                  + max(ss[(rbase + 3)*NK + ik_l], 0.0f)*wv.w;
+                device const half  * pm = (device const half  *) (m   + (uint64_t) i_b*args.nbm1 + (uint64_t) (i_stream % args.mask_ne3)*args.nbm3);
+                device       float * pd = (device       float *) (dst + (uint64_t) i_b*args.nb1  + (uint64_t) i_stream*args.nb3);
+                pd[ik] = score + (float) pm[ik];
+            }
+        }
+        if (ib + BSTEP < n_batch) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+#endif // GGML_METAL_HAS_TENSOR

@@ -1967,16 +1967,37 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(has_idx ? idx_t : q), 6);
 
-    const int nsg   = OP_LIGHTNING_INDEXER_NSG;
-    const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
-    const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    const int64_t nh      = q->ne[1];
+    const int64_t n_batch = q->ne[2];
 
-    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, has_idx);
+    int     variant = 0;
+    int     nsg     = OP_LIGHTNING_INDEXER_NSG;
+    int     nkptg   = OP_LIGHTNING_INDEXER_NKPSG * nsg;
+    int16_t nbptg   = (n_batch >= 16) ? OP_LIGHTNING_INDEXER_NBPTG_PREFILL : OP_LIGHTNING_INDEXER_NBPTG;
+
+    if (props_dev->has_tensor && nh == 4 && n_batch >= 16) {
+        if (k->type == GGML_TYPE_F16 && !has_idx &&
+                (nbk2 % sizeof(ggml_fp16_t) == 0) && (nbk3 % sizeof(ggml_fp16_t) == 0) &&
+                (nbk2 / sizeof(ggml_fp16_t) <= (uint64_t) INT32_MAX)) {
+            variant = 2;
+            nsg     = OP_LIGHTNING_INDEXER_NAX_F16_NSG;
+            nkptg   = OP_LIGHTNING_INDEXER_NAX_F16_NK;
+            nbptg   = OP_LIGHTNING_INDEXER_NAX_F16_NBPTG;
+        } else {
+            variant = 1;
+            nsg     = OP_LIGHTNING_INDEXER_NAX_NSG;
+            nkptg   = OP_LIGHTNING_INDEXER_NAX_NK;
+            nbptg   = OP_LIGHTNING_INDEXER_NAX_NBPTG;
+        }
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, k->type, has_idx, nbptg, variant);
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc,
             (n_kv + nkptg - 1)/nkptg,
-            (q->ne[2] + nbptg - 1)/nbptg,
+            (n_batch + nbptg - 1)/nbptg,
             q->ne[3], 32, nsg, 1);
 
     return 1;
@@ -7660,8 +7681,8 @@ static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
         /*.top_k =*/ (int32_t) op->ne[0],
     };
 
-    // shared memory: 256-entry histogram + bucket/above scalars
-    const size_t smem_histo  = GGML_PAD(256*sizeof(uint32_t), 16);
+    // shared memory: sharded 256-entry histograms + exact-value counters + bucket/above scalars
+    const size_t smem_histo  = GGML_PAD((OP_TOP_K_RADIX_N_SHARDS * 256 + OP_TOP_K_RADIX_EXTRA_COUNTERS) * sizeof(uint32_t), 16);
     const size_t smem_bucket = GGML_PAD(    sizeof(uint32_t), 16);
     const size_t smem_above  = GGML_PAD(    sizeof(uint32_t), 16);
 
