@@ -179,6 +179,9 @@
 
 #define OP_TOP_K_RADIX_N_SHARDS              4
 #define OP_TOP_K_RADIX_EXTRA_COUNTERS        8
+#define OP_TOP_K_ARGMAX_MIN_NCOLS        16384
+#define OP_TOP_K_ARGMAX_CHUNK             2048
+#define OP_TOP_K_ARGMAX_NPART_MAX           64
 
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11
@@ -1444,6 +1447,17 @@ typedef struct {
     uint64_t nb03;
     int32_t  top_k;  // k
 } ggml_metal_kargs_top_k;
+
+typedef struct {
+    int32_t  ne00;    // number of columns (elements per row)
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  n_parts; // stage-1 threadgroups per row
+} ggml_metal_kargs_top_k_argmax;
 
 // widths at or above this use the threadgroup FWHT kernel, one row per threadgroup
 // with GGML_METAL_FWHT_TG_NT threads, instead of one row per simdgroup

@@ -249,6 +249,147 @@ static inline uint ggml_top_k_f2ui(float x) {
     return y;
 }
 
+// 2-stage multi-TG argmax for large-vocab TOP_K(k=1), matching ggml_top_k_f2ui ordering
+// and lowest-column tie-breaking identically to kernel_top_k_f32_i32's single-TG path.
+kernel void kernel_top_k_f32_i32_argmax_part(
+        constant ggml_metal_kargs_top_k_argmax & args,
+        device const char * src0,
+        device   uint32_t * tmp,
+        threadgroup  uint * sh_key [[threadgroup(0)]],
+        threadgroup  uint * sh_idx [[threadgroup(1)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const uint part    = tgpig.x;
+    const uint i01     = tgpig.y;
+    const uint i02     = tgpig.z % (uint) args.ne02;
+    const uint i03     = tgpig.z / (uint) args.ne02;
+    const uint ncols   = (uint) args.ne00;
+    const uint n_parts = (uint) args.n_parts;
+
+    const uint64_t row = (uint64_t) i01 + (uint64_t) args.ne01 * ((uint64_t) i02 + (uint64_t) args.ne02 * (uint64_t) i03);
+    device const float * src0_row = (device const float *) (
+        src0 + (uint64_t) i01 * args.nb01 + (uint64_t) i02 * args.nb02 + (uint64_t) i03 * args.nb03);
+
+    const uint tid   = tpitg.x;
+    const uint ntg_x = ntg.x;
+    const uint lane  = tid & 31u;
+    const uint wg    = tid >> 5u;
+    const uint nw    = ntg_x >> 5u;
+
+    const bool aligned      = (((uintptr_t) src0_row) & 15u) == 0u;
+    const uint64_t vec_cols = aligned ? ((uint64_t) ncols >> 2u) : 0ull;
+    const uint64_t stride   = (uint64_t) n_parts * (uint64_t) ntg_x;
+    const uint64_t gtid     = (uint64_t) part * (uint64_t) ntg_x + (uint64_t) tid;
+
+    uint best_key = 0u;
+    uint best_idx = 0xFFFFFFFFu;
+    if (aligned) {
+        device const float4 * vsrc = (device const float4 *) src0_row;
+        for (uint64_t vi = gtid; vi < vec_cols; vi += stride) {
+            const float4 v = vsrc[vi];
+            const uint base = (uint) (vi << 2u);
+            const uint k0 = ggml_top_k_f2ui(v.x);
+            const uint k1 = ggml_top_k_f2ui(v.y);
+            const uint k2 = ggml_top_k_f2ui(v.z);
+            const uint k3 = ggml_top_k_f2ui(v.w);
+            uint lk = k0;
+            uint li = base;
+            if (k1 > lk) { lk = k1; li = base + 1u; }
+            if (k2 > lk) { lk = k2; li = base + 2u; }
+            if (k3 > lk) { lk = k3; li = base + 3u; }
+            if (best_idx == 0xFFFFFFFFu || lk > best_key) {
+                best_key = lk;
+                best_idx = li;
+            }
+        }
+    }
+    for (uint64_t i = (vec_cols << 2u) + gtid; i < (uint64_t) ncols; i += stride) {
+        const uint key = ggml_top_k_f2ui(src0_row[i]);
+        if (best_idx == 0xFFFFFFFFu || key > best_key) {
+            best_key = key;
+            best_idx = (uint) i;
+        }
+    }
+
+    const uint wmax = simd_max(best_key);
+    const uint widx = simd_min(best_key == wmax ? best_idx : 0xFFFFFFFFu);
+    if (lane == 0u) {
+        sh_key[wg] = wmax;
+        sh_idx[wg] = widx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint gk = 0u;
+        uint gi = 0xFFFFFFFFu;
+        for (uint w = 0u; w < nw; ++w) {
+            const uint wk = sh_key[w];
+            const uint wi = sh_idx[w];
+            if (wi != 0xFFFFFFFFu && (gi == 0xFFFFFFFFu || wk > gk || (wk == gk && wi < gi))) {
+                gk = wk;
+                gi = wi;
+            }
+        }
+        const uint64_t out_off = (row * (uint64_t) n_parts + (uint64_t) part) * 2ull;
+        tmp[out_off + 0ull] = gk;
+        tmp[out_off + 1ull] = gi;
+    }
+}
+
+kernel void kernel_top_k_f32_i32_argmax_final(
+        constant ggml_metal_kargs_top_k_argmax & args,
+        device const uint32_t * tmp,
+        device        int32_t * dst,
+        threadgroup      uint * sh_key [[threadgroup(0)]],
+        threadgroup      uint * sh_idx [[threadgroup(1)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const uint64_t row = (uint64_t) tgpig.x;
+    const uint n_parts = (uint) args.n_parts;
+    device const uint32_t * row_tmp = tmp + row * (uint64_t) n_parts * 2ull;
+
+    const uint tid   = tpitg.x;
+    const uint ntg_x = ntg.x;
+    const uint lane  = tid & 31u;
+    const uint wg    = tid >> 5u;
+    const uint nw    = ntg_x >> 5u;
+
+    uint best_key = 0u;
+    uint best_idx = 0xFFFFFFFFu;
+    for (uint i = tid; i < n_parts; i += ntg_x) {
+        const uint pk = row_tmp[(uint64_t) i * 2ull + 0ull];
+        const uint pi = row_tmp[(uint64_t) i * 2ull + 1ull];
+        if (pi != 0xFFFFFFFFu && (best_idx == 0xFFFFFFFFu || pk > best_key || (pk == best_key && pi < best_idx))) {
+            best_key = pk;
+            best_idx = pi;
+        }
+    }
+
+    const uint wmax = simd_max(best_key);
+    const uint widx = simd_min(best_key == wmax ? best_idx : 0xFFFFFFFFu);
+    if (lane == 0u) {
+        sh_key[wg] = wmax;
+        sh_idx[wg] = widx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint gk = 0u;
+        uint gi = 0xFFFFFFFFu;
+        for (uint w = 0u; w < nw; ++w) {
+            const uint wk = sh_key[w];
+            const uint wi = sh_idx[w];
+            if (wi != 0xFFFFFFFFu && (gi == 0xFFFFFFFFu || wk > gk || (wk == gk && wi < gi))) {
+                gk = wk;
+                gi = wi;
+            }
+        }
+        dst[row] = (int32_t) gi;
+    }
+}
+
 kernel void kernel_top_k_f32_i32(
         constant   ggml_metal_kargs_top_k & args,
         device   const char * src0,
