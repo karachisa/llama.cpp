@@ -1666,6 +1666,112 @@ struct test_dsv4_hc_chain : public test_case {
     }
 };
 
+// MUL_MAT(Q8_0, F32) + SCALE + [VIEW] + UNARY(SILU) fusion (HC down/inject projection)
+struct test_hc_down_inject_scale_silu : public test_case {
+    const ggml_type wtype;
+    const int64_t   k;
+    const int64_t   m;
+    const int64_t   lo_off;
+    const int64_t   lo_ne0;
+    const int64_t   n_tokens;
+    const float     scale;
+    const float     bias;
+    const bool      sc_output;
+    const bool      sc_inplace;
+    const bool      mm_multi_use;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_hc_down_inject_scale_silu(
+            ggml_type wtype, int64_t k, int64_t m, int64_t lo_off, int64_t lo_ne0, int64_t n_tokens,
+            float scale = 0.25f, float bias = 0.0f, bool sc_output = false, bool sc_inplace = false,
+            bool mm_multi_use = false)
+        : wtype(wtype), k(k), m(m), lo_off(lo_off), lo_ne0(lo_ne0), n_tokens(n_tokens),
+          scale(scale), bias(bias), sc_output(sc_output), sc_inplace(sc_inplace),
+          mm_multi_use(mm_multi_use) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SCALE_SILU";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR11(wtype, k, m, lo_off, lo_ne0, n_tokens, scale, bias, sc_output, sc_inplace, mm_multi_use);
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        return is_htp_backend(backend) ? 5e-3 : 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, wtype, k, m);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
+        ggml_set_name(w, "w");
+        ggml_set_name(x, "x");
+
+        ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(mm, "mm");
+
+        ggml_tensor * sc = nullptr;
+        if (sc_inplace) {
+            sc = ggml_scale_inplace(ctx, mm, scale);
+        } else if (bias != 0.0f) {
+            sc = ggml_scale_bias(ctx, mm, scale, bias);
+        } else {
+            sc = ggml_scale(ctx, mm, scale);
+        }
+        ggml_set_name(sc, "sc");
+        if (sc_output) {
+            ggml_set_output(sc);
+        }
+
+        const bool has_split = (lo_off != 0 || lo_ne0 != m);
+        ggml_tensor * lo_in = has_split
+            ? ggml_view_2d(ctx, sc, lo_ne0, n_tokens, sc->nb[1], (size_t) lo_off * sizeof(float))
+            : sc;
+        ggml_tensor * silu = ggml_silu(ctx, lo_in);
+        ggml_set_name(silu, "silu");
+        verify.push_back(silu);
+
+        ggml_tensor * out = silu;
+        if (has_split) {
+            const int64_t inj_off = (lo_off == 0) ? lo_ne0 : 0;
+            const int64_t inj_ne0 = (lo_off == 0) ? (m - lo_ne0) : lo_off;
+            ggml_tensor * inj_view = ggml_view_2d(ctx, sc, inj_ne0, n_tokens, sc->nb[1], (size_t) inj_off * sizeof(float));
+            ggml_tensor * inj_out  = ggml_cont(ctx, inj_view);
+            ggml_set_name(inj_out, "inject");
+            verify.push_back(inj_out);
+            out = ggml_concat(ctx, silu, inj_out, 0);
+        } else if (sc_output) {
+            verify.push_back(sc);
+        }
+
+        if (mm_multi_use) {
+            ggml_tensor * mm_use = ggml_scale(ctx, mm, 0.5f);
+            ggml_set_name(mm_use, "mm_use");
+            verify.push_back(mm_use);
+            out = ggml_concat(ctx, out, mm_use, 0);
+        }
+
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            init_tensor_uniform(t, -0.25f, 0.25f);
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -4576,6 +4682,31 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
         }
+    }
+
+    // M3-A Stage A1: MUL_MAT(Q8_0) + SCALE + [VIEW] + UNARY(SILU)
+    for (int64_t n_tokens : { 1, 2, 3, 4, 8, 9, 16, 32 }) {
+        // Qwen4 trunk split [8192, 260] -> lo [256] + inject [4]
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, 260, 0, 256, n_tokens));
+        // Qwen4 trunk head no-split [8192, 256]
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, 256, 0, 256, n_tokens));
+    }
+    for (int64_t n_tokens : { 1, 3, 4, 8, 9 }) {
+        // Small-K (sgr at pp1, MMA at pp2..8) + non-zero lo_off
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 260, 4, 256, n_tokens, 0.5f));
+        // sc OUTPUT flag (forces write_scale=true even without split)
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 256, 0, 256, n_tokens, 0.25f, 0.0f, true));
+        // In-place sc == mm reuse (split + no-split)
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 260, 0, 256, n_tokens, 0.25f, 0.0f, false, true));
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 256, 0, 256, n_tokens, 0.25f, 0.0f, false, true));
+        // Negative fallbacks: bias != 0 and multi-use mm
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 260, 0, 256, n_tokens, 0.25f, 0.125f));
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 260, 0, 256, n_tokens, 0.25f, 0.0f, false, false, true));
+    }
+    // Exercise MMA NSG == 1 and nt2 / nt4 tiles (rt1)
+    for (int64_t n_tokens : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 2052, 0, 2048, n_tokens));
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 4100, 0, 4096, n_tokens));
     }
 
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {

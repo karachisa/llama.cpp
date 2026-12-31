@@ -6,7 +6,8 @@ constant short FC_mul_mv_mma_ne12 [[function_constant(FC_MUL_MV_MMA + 1)]];
 constant short FC_mul_mv_mma_r2   [[function_constant(FC_MUL_MV_MMA + 2)]];
 constant short FC_mul_mv_mma_r3   [[function_constant(FC_MUL_MV_MMA + 3)]];
 constant int   FC_mul_mv_mma_ne00 [[function_constant(FC_MUL_MV_MMA + 4)]];
-constant bool  FC_mul_mv_mma_add  [[function_constant(FC_MUL_MV_MMA + 5)]];
+constant bool  FC_mul_mv_mma_add         [[function_constant(FC_MUL_MV_MMA + 5)]];
+constant bool  FC_mul_mv_mma_write_scale [[function_constant(FC_MUL_MV_MMA + 6)]];
 
 // a lane of a few-row MMA tile: A fragment row fm, B fragment columns fn and fn + 1
 struct mul_mv_mma_tile {
@@ -482,6 +483,191 @@ template [[host_name("kernel_mul_mv_mma_q4_0_f32_nt4_rt2")]] kernel mul_mv_mma_t
 template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<1, 1, mul_mv_mma_q8_0>;
 template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<2, 1, mul_mv_mma_q8_0>;
 template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q8_0>;
+
+static inline void helper_mma_store_scale_silu(
+        device char * dst_lo,
+        device char * dst_sc,
+        uint64_t off_lo,
+        uint64_t off_sc,
+        int r0,
+        int lo_off,
+        int lo_ne0,
+        float scale,
+        float tot,
+        bool write_scale) {
+    const float scaled = scale * tot;
+    if (write_scale) {
+        *((device float *) (dst_sc + off_sc) + r0) = scaled;
+    }
+    if (r0 >= lo_off && r0 < lo_off + lo_ne0) {
+        *((device float *) (dst_lo + off_lo) + (r0 - lo_off)) = scaled / (1.0f + exp(-scaled));
+    }
+}
+
+template<short NT>
+inline void mul_mv_mma_store_scale_silu(
+        thread float (&acc)[1][NT][2],
+        constant ggml_metal_kargs_mul_mv_mma_scale_silu & args,
+        device char * dst_lo,
+        device char * dst_sc,
+        threadgroup char * shmem,
+        thread const mul_mv_mma_tile & tile, ushort tiisg, ushort sgitg) {
+    const short NSG = FC_mul_mv_mma_nsg;
+
+    if (NSG == 1) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            const int r0 = tile.i01 + 8 * t + tile.fm;
+            if (r0 < args.mv.ne01) {
+                const int r10 = tile.i11 + tile.fn;
+                if (r10 < args.mv.ne11) {
+                    const uint64_t off_lo = (uint64_t) tile.i1m * args.nb_lo2 + (uint64_t) r10 * args.nb_lo1;
+                    const uint64_t off_sc = (uint64_t) tile.i1m * args.nb_sc2 + (uint64_t) r10 * args.nb_sc1;
+                    helper_mma_store_scale_silu(
+                        dst_lo, dst_sc, off_lo, off_sc,
+                        r0, args.lo_off, args.lo_ne0, args.scale, acc[0][t][0], FC_mul_mv_mma_write_scale);
+                }
+                const int r11 = r10 + 1;
+                if (r11 < args.mv.ne11) {
+                    const uint64_t off_lo = (uint64_t) tile.i1m * args.nb_lo2 + (uint64_t) r11 * args.nb_lo1;
+                    const uint64_t off_sc = (uint64_t) tile.i1m * args.nb_sc2 + (uint64_t) r11 * args.nb_sc1;
+                    helper_mma_store_scale_silu(
+                        dst_lo, dst_sc, off_lo, off_sc,
+                        r0, args.lo_off, args.lo_ne0, args.scale, acc[0][t][1], FC_mul_mv_mma_write_scale);
+                }
+            }
+        }
+        return;
+    }
+
+    threadgroup float * red = (threadgroup float *) shmem;
+
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        red[(sgitg * NT + t) * 64 + 2 * tiisg + 0] = acc[0][t][0];
+        red[(sgitg * NT + t) * 64 + 2 * tiisg + 1] = acc[0][t][1];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short idx = sgitg * 32 + tiisg; idx < NT * 64; idx += NSG * 32) {
+        float sum = 0.0f;
+        for (short sg = 0; sg < NSG; ++sg) {
+            sum += red[sg * (NT * 64) + idx];
+        }
+
+        const short t = idx / 64;
+        const short l = (idx % 64) / 2;
+        const short e = idx % 2;
+
+        const int r0 = tile.i01 + 8 * t + mul_mv_mma_lane_fm(l);
+        const int r1 = tile.i11 + mul_mv_mma_lane_fn(l) + e;
+
+        if (r0 < args.mv.ne01 && r1 < args.mv.ne11) {
+            const uint64_t off_lo = (uint64_t) tile.i1m * args.nb_lo2 + (uint64_t) r1 * args.nb_lo1;
+            const uint64_t off_sc = (uint64_t) tile.i1m * args.nb_sc2 + (uint64_t) r1 * args.nb_sc1;
+            helper_mma_store_scale_silu(
+                dst_lo, dst_sc, off_lo, off_sc,
+                r0, args.lo_off, args.lo_ne0, args.scale, sum, FC_mul_mv_mma_write_scale);
+        }
+    }
+}
+
+// Fused few-row MMA (RT = 1, ne11 <= 8) for Q8_0 + SCALE + [VIEW] + SILU
+template<short NT>
+kernel void kernel_mul_mv_mma_q8_0_f32_scale_silu(
+        constant ggml_metal_kargs_mul_mv_mma_scale_silu & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst_lo,
+        device       char * dst_sc,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    using Q = mul_mv_mma_q8_0;
+
+    const short NSG = FC_mul_mv_mma_nsg;
+
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, 1>(args.mv, tgpig, tiisg);
+
+    device const ushort * x[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        x[t] = (device const ushort *) mul_mv_mma_src0_row(tile, args.mv, src0, t) + Q::a_off(tile.fn);
+    }
+
+    device const float2 * y[1][2];
+    FOR_UNROLL (short e = 0; e < 2; ++e) {
+        y[0][e] = (device const float2 *) (mul_mv_mma_src1_row(tile, args.mv, src1, 0, e) + Q::b_off(tile.fm));
+    }
+
+    float acc[1][NT][2] = {};
+
+    const int nb = FC_mul_mv_mma_ne00 / Q::qk;
+    constexpr short us_blk = sizeof(typename Q::block) / 2;
+
+    typename Q::quants q[NT];
+    float  d[NT];
+    float2 b0[1][2];
+    float2 b1[1][2];
+
+    const int ib0 = min((int) sgitg, nb - 1);
+    load_mma_blk_a<Q, NT>(x, ib0 * us_blk, tile.fn, q, d);
+    load_mma_blk_b<Q, 1>(y, ib0, b0, b1);
+
+    for (int ib = sgitg; ib < nb; ib += NSG) {
+        typename Q::quants qc[NT];
+        float  dc[NT];
+        float2 b0c[1][2];
+        float2 b1c[1][2];
+
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            qc[t] = Q::prep(q[t]);
+            dc[t] = d[t];
+        }
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            b0c[0][e] = b0[0][e];
+            b1c[0][e] = Q::prep_b1(b1[0][e]);
+        }
+
+        const int ibn = min(ib + NSG, nb - 1);
+        load_mma_blk_a<Q, NT>(x, ibn * us_blk, tile.fn, q, d);
+        load_mma_blk_b<Q, 1>(y, ibn, b0, b1);
+
+        simdgroup_float8x8 mp[NT];
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            mp[t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+
+        FOR_UNROLL (short s = 0; s < 4; ++s) {
+            simdgroup_float8x8 mb;
+            const float2 v0 = Q::b1_step(s) ? b1c[0][0] : b0c[0][0];
+            const float2 v1 = Q::b1_step(s) ? b1c[0][1] : b0c[0][1];
+            mb.thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
+            mb.thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                const half2 h = Q::frag(qc[t], s);
+
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+
+                simdgroup_multiply_accumulate(mp[t], ma, mb, mp[t]);
+            }
+        }
+
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            acc[0][t][0] = fma(dc[t], mp[t].thread_elements()[0], acc[0][t][0]);
+            acc[0][t][1] = fma(dc[t], mp[t].thread_elements()[1], acc[0][t][1]);
+        }
+    }
+
+    mul_mv_mma_store_scale_silu<NT>(acc, args, dst_lo, dst_sc, shmem, tile, tiisg, sgitg);
+}
+
+typedef decltype(kernel_mul_mv_mma_q8_0_f32_scale_silu<1>) mul_mv_mma_scale_silu_t;
+template [[host_name("kernel_mul_mv_mma_q8_0_f32_scale_silu_nt1_rt1")]] kernel mul_mv_mma_scale_silu_t kernel_mul_mv_mma_q8_0_f32_scale_silu<1>;
+template [[host_name("kernel_mul_mv_mma_q8_0_f32_scale_silu_nt2_rt1")]] kernel mul_mv_mma_scale_silu_t kernel_mul_mv_mma_q8_0_f32_scale_silu<2>;
+template [[host_name("kernel_mul_mv_mma_q8_0_f32_scale_silu_nt4_rt1")]] kernel mul_mv_mma_scale_silu_t kernel_mul_mv_mma_q8_0_f32_scale_silu<4>;
 
 // q5_K scale and min of sub-block j from the 12 packed bytes, held as 3 words
 inline float2 mul_mv_mma_q5_K_scale_min(thread const uint * w, short j) {
