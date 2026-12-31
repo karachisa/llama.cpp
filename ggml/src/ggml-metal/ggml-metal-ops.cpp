@@ -55,7 +55,7 @@ struct ggml_metal_op {
         this->debug_graph     = debug_graph;
         this->gf              = gf;
 
-        idxs.reserve(gf->n_nodes);
+        idxs.reserve((size_t) std::max(0, idx_end - idx_start));
 
         // filter empty nodes
         // TODO: this can be removed when the allocator starts filtering them earlier

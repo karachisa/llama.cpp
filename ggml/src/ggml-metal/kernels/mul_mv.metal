@@ -4012,7 +4012,9 @@ static inline void kernel_mul_mv_iq4_xs_f32_pair_impl(
     const short ib = it/2;
     const short il = it%2;
 
-    shmem_f32[tiisg] = kvalues_iq4nl_f[tiisg%16];
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = kvalues_iq4nl_f[tiisg%16];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint64_t y_base_off = (uint64_t)(ix*QK_K + ib*32 + il*8) * sizeof(float);
@@ -4097,8 +4099,10 @@ kernel void kernel_mul_mv_id_grp(
 
     if (i02 == -1) {
         device float * dst_f32 = (device float *)(dst + ((uint64_t) idx*args.ne0 + (uint64_t) iid1*args.ne1*args.ne0)*sizeof(float));
+        const int row_begin = (int) tgpig.x * args.nr0 * (int) FC_mul_mv_nsg;
+        const int row_end   = min(row_begin + args.nr0 * (int) FC_mul_mv_nsg, args.ne0);
         const ushort nth = ntg.x*ntg.y*ntg.z;
-        for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
+        for (int i0 = row_begin + tiitg; i0 < row_end; i0 += nth) {
             dst_f32[i0] = 0.0f;
         }
         return;

@@ -706,6 +706,12 @@ ggml_metal_device_t ggml_metal_library_get_device(ggml_metal_library_t lib) {
     return lib->dev;
 }
 
+ggml_metal_pipelines_t ggml_metal_library_get_pipelines(ggml_metal_library_t lib);
+
+ggml_metal_pipelines_t ggml_metal_library_get_pipelines(ggml_metal_library_t lib) {
+    return lib->pipelines;
+}
+
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_metal_library_t lib, const char * name) {
     [lib->lock lock];
 

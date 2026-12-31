@@ -2203,6 +2203,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void discard(llama_seq_id seq_id) override {
         if (seq_id < 0) {
             std::fill(deferred_corrupted.begin(), deferred_corrupted.end(), false);
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                std::fill(pending_h[s].begin(), pending_h[s].end(), 0.0f);
+                std::fill(deferred_prev_h[s].begin(), deferred_prev_h[s].end(), 0.0f);
+                verify_h_rows[s] = 0;
+                verify_row0[s]   = -1;
+            }
             clear_deferred_only(-1);
             return;
         }
@@ -2210,6 +2216,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         deferred_corrupted[seq_id] = false;
+        std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+        std::fill(deferred_prev_h[seq_id].begin(), deferred_prev_h[seq_id].end(), 0.0f);
+        verify_h_rows[seq_id] = 0;
+        verify_row0[seq_id]   = -1;
         clear_deferred_only(seq_id);
     }
 
