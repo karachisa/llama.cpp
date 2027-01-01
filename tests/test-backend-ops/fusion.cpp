@@ -4116,6 +4116,236 @@ struct test_topk_moe : public test_case {
     }
 };
 
+// Adversarial tie-breaking and boundary coverage for TOPK_MOE 256 -> 8 (SOFTMAX, with_norm=1, no bias)
+struct test_topk_moe_256_8_adv : public test_case {
+    const int64_t n_rows;
+    const int     pattern;   // 0=normal, 1=all_equal, 2=boundary_ties, 3=same_lane_ties, 4=underflow_ties, 5=near_ties_1ulp
+    const float   scale_w;   // 0.0f = no GGML_OP_SCALE (scale=1.0), >0 = GGML_OP_SCALE(scale_w)
+    const bool    norm_bias; // false = clamp(6.103515625e-5), true = scale_bias(+1e-20)
+
+    ggml_tensor * logits           {};
+    ggml_tensor * weights          {};
+    ggml_tensor * selected_experts {};
+
+    std::vector<float>   logits_host;
+    std::vector<int32_t> expected_ids;
+    bool                 is_metal_backend = false;
+
+    test_topk_moe_256_8_adv(int64_t n_rows, int pattern, float scale_w = 0.0f, bool norm_bias = false) :
+        n_rows(n_rows), pattern(pattern), scale_w(scale_w), norm_bias(norm_bias) {}
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_rows, pattern, scale_w, norm_bias);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TOPK_MOE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int n_expert      = 256;
+        constexpr int n_expert_used = 8;
+
+        logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_rows);
+        ggml_set_name(logits, "logits");
+
+        ggml_tensor * probs = ggml_soft_max(ctx, logits);
+        ggml_set_name(probs, "probs");
+
+        selected_experts = ggml_argsort_top_k(ctx, probs, n_expert_used);
+        ggml_set_name(selected_experts, "selected_experts");
+
+        weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, n_rows), selected_experts);
+        weights = ggml_reshape_2d(ctx, weights, n_expert_used, n_rows);
+        ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights);
+        if (norm_bias) {
+            weights_sum = ggml_scale_bias(ctx, weights_sum, 1.0f, 1e-20f);
+        } else {
+            weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5f, INFINITY);
+        }
+        weights = ggml_div(ctx, weights, weights_sum);
+        weights = ggml_reshape_3d(ctx, weights, 1, n_expert_used, n_rows);
+        if (scale_w != 0.0f) {
+            weights = ggml_scale(ctx, weights, scale_w);
+        }
+        ggml_set_name(weights, "weights");
+        return weights;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        constexpr int n_expert      = 256;
+        constexpr int n_expert_used = 8;
+
+        is_metal_backend = false;
+        if (logits && logits->buffer) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(logits->buffer));
+            if (dev != nullptr) {
+                const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+                is_metal_backend = (reg_name != nullptr && strcmp(reg_name, "MTL") == 0);
+            }
+        }
+
+        logits_host.assign((size_t) n_rows * n_expert, 0.0f);
+        expected_ids.assign((size_t) n_rows * n_expert_used, -1);
+
+        std::mt19937 rng(1337u + (uint32_t) pattern * 97u + (uint32_t) n_rows);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            float * row = logits_host.data() + (size_t) r * n_expert;
+            if (pattern == 0) {
+                // normal well-separated logits (random permutation of distinct grid)
+                std::vector<int> perm(n_expert);
+                for (int i = 0; i < n_expert; ++i) {
+                    perm[i] = i;
+                }
+                std::shuffle(perm.begin(), perm.end(), rng);
+                for (int i = 0; i < n_expert; ++i) {
+                    row[i] = -4.0f + (float) perm[i] * 0.03125f;
+                }
+            } else if (pattern == 1) {
+                // all-equal ties: all 256 experts identical
+                for (int i = 0; i < n_expert; ++i) {
+                    row[i] = 1.25f;
+                }
+            } else if (pattern == 2) {
+                // boundary ties: 20 experts tied at top, rest low
+                for (int i = 0; i < n_expert; ++i) {
+                    row[i] = -5.0f;
+                }
+                for (int k = 0; k < 20; ++k) {
+                    row[(k * 13 + 7 + (int) r * 3) % n_expert] = 2.5f;
+                }
+            } else if (pattern == 3) {
+                // same-lane ties: even rows force all 8 pops from one lane (+1 cross-lane tie at higher ID);
+                // odd rows spread 10 tied experts across 2 lanes (lanes 3 and 19)
+                for (int i = 0; i < n_expert; ++i) {
+                    row[i] = -10.0f;
+                }
+                if ((r & 1) == 0) {
+                    const int ln = (int) ((r * 3) & 31);
+                    for (int j = 0; j < 8; ++j) {
+                        row[ln + j * 32] = 4.0f;
+                    }
+                    row[((ln + 19) & 31) + 7 * 32] = 4.0f;
+                } else {
+                    row[ 3 +   0] = 4.0f; row[ 3 +  64] = 4.0f; row[ 3 + 160] = 4.0f; row[ 3 + 224] = 4.0f;
+                    row[19 +  32] = 4.0f; row[19 +  64] = 4.0f; row[19 +  96] = 4.0f; row[19 + 128] = 4.0f;
+                    row[19 + 192] = 4.0f; row[19 + 224] = 4.0f;
+                }
+            } else if (pattern == 4) {
+                // softmax-underflow ties: only 3 non-zero probabilities, remaining 253 underflow to 0.0f
+                for (int i = 0; i < n_expert; ++i) {
+                    row[i] = -150.0f - (float) (255 - i) * 0.5f;
+                }
+                row[200] = 0.0f;
+                row[100] = 0.0f;
+                row[ 50] = 0.0f;
+            } else {
+                // 1-ULP near-ties around 1.0f after softmax max-shift:
+                // 4 experts at 0.0f, 10 tied experts at -2*FLT_EPSILON, 8 tied at -4*FLT_EPSILON
+                for (int i = 0; i < n_expert; ++i) {
+                    row[i] = -10.0f;
+                }
+                const int top4[4]  = { 201, 137, 73, 9 };
+                const int next10[10] = { 250, 218, 186, 154, 122, 90, 58, 26, 14, 2 };
+                const int next8[8] = { 17, 15, 13, 11, 7, 5, 3, 1 };
+                for (int id : top4)   { row[id] =  0.0f; }
+                for (int id : next10) { row[id] = -2.0f * FLT_EPSILON; }
+                for (int id : next8)  { row[id] = -4.0f * FLT_EPSILON; }
+            }
+
+            // Compute exact reference smaller-ID top-8 after FP32 softmax
+            float max_v = -INFINITY;
+            for (int i = 0; i < n_expert; ++i) {
+                max_v = std::max(max_v, row[i]);
+            }
+            float p[n_expert];
+            float sum_v = 0.0f;
+            for (int i = 0; i < n_expert; ++i) {
+                p[i] = std::exp(row[i] - max_v);
+                sum_v += p[i];
+            }
+            const float inv_s = 1.0f / sum_v;
+            for (int i = 0; i < n_expert; ++i) {
+                p[i] *= inv_s;
+            }
+            std::vector<int32_t> order(n_expert);
+            for (int i = 0; i < n_expert; ++i) {
+                order[i] = i;
+            }
+            std::sort(order.begin(), order.end(), [&](int32_t x, int32_t y) {
+                if (p[x] != p[y]) {
+                    return p[x] > p[y];
+                }
+                return x < y;
+            });
+            for (int k = 0; k < n_expert_used; ++k) {
+                expected_ids[(size_t) r * n_expert_used + k] = order[k];
+            }
+        }
+
+        ggml_backend_tensor_set(logits, logits_host.data(), 0, ggml_nbytes(logits));
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const ggml_tensor * src = t->view_src ? t->view_src : t;
+            if (src != logits) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        constexpr int n_expert      = 256;
+        constexpr int n_expert_used = 8;
+        GGML_ASSERT(n == (size_t) n_rows * n_expert_used);
+
+        double sum_a = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            sum_a += a[i];
+        }
+        // Any 8 distinct IDs in [0, 255] sum to >= 28 per row; normalized weights sum to scale (<= 2.5) per row
+        const bool is_ids = sum_a >= 20.0 * (double) n_rows;
+
+        if (!is_ids) {
+            for (int64_t r = 0; r < n_rows; ++r) {
+                for (int k = 0; k + 1 < n_expert_used; ++k) {
+                    if (a[(size_t) r * n_expert_used + k] < a[(size_t) r * n_expert_used + k + 1]) {
+                        return 1.0;
+                    }
+                }
+            }
+            return nmse(a, b, n);
+        }
+
+        for (int64_t r = 0; r < n_rows; ++r) {
+            bool seen[n_expert] = {};
+            const float * row = logits_host.data() + (size_t) r * n_expert;
+            for (int k = 0; k < n_expert_used; ++k) {
+                const int32_t id_a = (int32_t) a[(size_t) r * n_expert_used + k];
+                const int32_t id_b = (int32_t) b[(size_t) r * n_expert_used + k];
+                if ((float) id_a != a[(size_t) r * n_expert_used + k] || id_a < 0 || id_a >= n_expert || seen[id_a]) {
+                    return 1.0;
+                }
+                seen[id_a] = true;
+                if (id_b < 0 || id_b >= n_expert) {
+                    return 1.0;
+                }
+                if (is_metal_backend && id_a != expected_ids[(size_t) r * n_expert_used + k]) {
+                    return 1.0;
+                }
+                if (pattern != 4 && std::fabs(row[id_a] - row[id_b]) > 1e-5f) {
+                    return 1.0;
+                }
+            }
+        }
+        return 0.0;
+    }
+};
+
 struct test_moe_reduce : public test_case {
     const int64_t n_embd;
     const int64_t n_expert_used;
@@ -6217,6 +6447,25 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (float scale_w : {0.0f, 2.0f}) {
         test_cases.emplace_back(new test_topk_moe({8, 22, 1, 1}, 4, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
         test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
+    }
+
+    // Specialized 256 -> 8 SOFTMAX with_norm=true path (1-TG for n_rows <= 4, multi-TG for n_rows >= 5)
+    for (int64_t n_rows : {1, 3, 4, 5, 8, 16}) {
+        for (float scale_w : {0.0f, 2.5f}) {
+            test_cases.emplace_back(new test_topk_moe({256, n_rows, 1, 1}, 8, true, false, GATING_FUNC_SOFTMAX, scale_w, 1, false));
+        }
+        for (int pattern : {0, 1, 2, 3, 4, 5}) {
+            test_cases.emplace_back(new test_topk_moe_256_8_adv(n_rows, pattern, 0.0f, false));
+        }
+    }
+    for (int64_t n_rows : {1, 4, 5, 8}) {
+        for (int pattern : {0, 2, 3, 4, 5}) {
+            test_cases.emplace_back(new test_topk_moe_256_8_adv(n_rows, pattern, 2.5f, false));
+        }
+    }
+    for (int64_t n_rows : {1, 4, 5, 16}) {
+        test_cases.emplace_back(new test_topk_moe_256_8_adv(n_rows, 0, 0.0f, true));
+        test_cases.emplace_back(new test_topk_moe_256_8_adv(n_rows, 3, 2.5f, true));
     }
 
     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1

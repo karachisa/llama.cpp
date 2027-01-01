@@ -1011,6 +1011,131 @@ kernel void kernel_topk_moe_f32(
     }
 }
 
+inline void topk_moe_cas_desc(thread float & va, thread int & ia, thread float & vb, thread int & ib) {
+    if (vb > va || (vb == va && ib < ia)) {
+        const float tv = va; va = vb; vb = tv;
+        const int   ti = ia; ia = ib; ib = ti;
+    }
+}
+
+inline void topk_moe_sort8_desc(
+        thread float & v0, thread int & i0, thread float & v1, thread int & i1,
+        thread float & v2, thread int & i2, thread float & v3, thread int & i3,
+        thread float & v4, thread int & i4, thread float & v5, thread int & i5,
+        thread float & v6, thread int & i6, thread float & v7, thread int & i7) {
+    // 19-op Knuth optimal 8-element sorting network with exact smaller-ID tie-breaking
+    topk_moe_cas_desc(v0, i0, v1, i1);
+    topk_moe_cas_desc(v2, i2, v3, i3);
+    topk_moe_cas_desc(v4, i4, v5, i5);
+    topk_moe_cas_desc(v6, i6, v7, i7);
+    topk_moe_cas_desc(v0, i0, v2, i2);
+    topk_moe_cas_desc(v1, i1, v3, i3);
+    topk_moe_cas_desc(v4, i4, v6, i6);
+    topk_moe_cas_desc(v5, i5, v7, i7);
+    topk_moe_cas_desc(v1, i1, v2, i2);
+    topk_moe_cas_desc(v5, i5, v6, i6);
+    topk_moe_cas_desc(v0, i0, v4, i4);
+    topk_moe_cas_desc(v1, i1, v5, i5);
+    topk_moe_cas_desc(v2, i2, v6, i6);
+    topk_moe_cas_desc(v3, i3, v7, i7);
+    topk_moe_cas_desc(v2, i2, v4, i4);
+    topk_moe_cas_desc(v3, i3, v5, i5);
+    topk_moe_cas_desc(v1, i1, v2, i2);
+    topk_moe_cas_desc(v3, i3, v4, i4);
+    topk_moe_cas_desc(v5, i5, v6, i6);
+}
+
+// Specialized bit-exact TOPK_MOE for n_expert=256, top_k=8, gating=SOFTMAX, with_norm=true, pbias=false.
+// Supports both 1-TG multi-simdgroup dispatch (n_rows <= 4, gx=1, nsg=n_rows) and
+// multi-TG single-simdgroup dispatch (n_rows >= 5, gx=n_rows, nsg=1).
+kernel void kernel_topk_moe_f32_256_8(
+        constant   ggml_metal_kargs_topk_moe & args,
+        device const char * src0,
+        device       float * weights,
+        device      int32_t * ids,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort    nsg[[simdgroups_per_threadgroup]]) {
+    const int row = (int) tgpig.x * (int) nsg + (int) sgitg;
+    if (row >= args.ne01) {
+        return;
+    }
+
+    const int lane = (int) tiisg;
+
+    device const float   * logits_row  = (device const float *) (src0 + (uint64_t) row * args.nb01);
+    device       float   * weights_row = weights + (uint64_t) row * 8;
+    device       int32_t * ids_row     = ids + (uint64_t) row * (args.nb1_ids / sizeof(int32_t));
+
+    // Full 256-expert FP32 softmax before top-8 ranking, bit-exact with kernel_topk_moe_f32
+    float wt[8];
+    float max_val = -INFINITY;
+    FOR_UNROLL (int i = 0; i < 8; ++i) {
+        const float v = logits_row[lane + i * 32];
+        const float c = isnan(v) ? -FLT_MAX : v;
+        wt[i] = c;
+        max_val = max(max_val, c);
+    }
+    max_val = simd_max(max_val);
+
+    float sum_val = 0.0f;
+    FOR_UNROLL (int i = 0; i < 8; ++i) {
+        const float e = exp(wt[i] - max_val);
+        wt[i] = e;
+        sum_val += e;
+    }
+    sum_val = simd_sum(sum_val);
+
+    const float inv_sum = 1.0f / sum_val;
+    FOR_UNROLL (int i = 0; i < 8; ++i) {
+        wt[i] *= inv_sum;
+    }
+
+    float v0 = wt[0], v1 = wt[1], v2 = wt[2], v3 = wt[3];
+    float v4 = wt[4], v5 = wt[5], v6 = wt[6], v7 = wt[7];
+    int   i0 = lane +   0, i1 = lane +  32, i2 = lane +  64, i3 = lane +  96;
+    int   i4 = lane + 128, i5 = lane + 160, i6 = lane + 192, i7 = lane + 224;
+
+    topk_moe_sort8_desc(v0, i0, v1, i1, v2, i2, v3, i3, v4, i4, v5, i5, v6, i6, v7, i7);
+
+    float out_w  = 0.0f;
+    int   out_id = 0;
+    float wt_sum = 0.0f;
+
+    FOR_UNROLL (int k = 0; k < 8; ++k) {
+        const float bv  = simd_max(v0);
+        const int   be  = simd_min(v0 == bv ? i0 : 256);
+        const bool  won = (i0 == be);
+
+        if (won) {
+            wt_sum += bv;
+        }
+        if (k == lane) {
+            out_w  = bv;
+            out_id = be;
+        }
+        if (won) {
+            if (k < 7) { v0 = v1; i0 = i1; }
+            if (k < 6) { v1 = v2; i1 = i2; }
+            if (k < 5) { v2 = v3; i2 = i3; }
+            if (k < 4) { v3 = v4; i3 = i4; }
+            if (k < 3) { v4 = v5; i4 = i5; }
+            if (k < 2) { v5 = v6; i5 = i6; }
+            if (k < 1) { v6 = v7; i6 = i7; }
+        }
+    }
+
+    wt_sum = simd_sum(wt_sum);
+    wt_sum = max(wt_sum, args.clamp) + args.bias;
+    const float inv = 1.0f / wt_sum;
+
+    if (lane < 8) {
+        ids_row[lane]     = out_id;
+        weights_row[lane] = (out_w * inv) * args.scale;
+    }
+}
+
 // fused MoE expert weighting + reduction: weighted = sum(experts[e] * weights[e]).
 // The host guarantees all tensors are contiguous F32.
 kernel void kernel_moe_reduce_f32(

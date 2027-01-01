@@ -8880,6 +8880,77 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
         /*.scale =*/ scale,
     };
 
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+
+    static const bool topk_moe_fast_disable =
+        std::getenv("GGML_METAL_TOPK_MOE_FAST_DISABLE") != nullptr &&
+        std::atoi(std::getenv("GGML_METAL_TOPK_MOE_FAST_DISABLE")) != 0;
+
+    bool has_delayed_softmax = false;
+    for (int j = 1; j < n_fuse; ++j) {
+        if (ctx->node(idx + j)->op == GGML_OP_SOFT_MAX) {
+            has_delayed_softmax = true;
+            break;
+        }
+    }
+
+    const bool weights_shape_ok = with_scale
+        ? (weights->ne[0] == 1 && weights->ne[1] == 8 && weights->ne[2] == n_tokens && weights->ne[3] == 1)
+        : (weights->ne[0] == 8 && weights->ne[1] == n_tokens && weights->ne[2] == 1 && weights->ne[3] == 1);
+
+    const bool use_fast_256_8 =
+        !topk_moe_fast_disable &&
+        props_dev != nullptr &&
+        props_dev->has_simdgroup_reduction &&
+        n_expert == 256 &&
+        n_expert_used == 8 &&
+        gating == 0 &&
+        first->op == GGML_OP_SOFT_MAX &&
+        prob_bias == nullptr &&
+        with_norm &&
+        !has_delayed_softmax &&
+        n_tokens > 0 &&
+        logits->type == GGML_TYPE_F32 &&
+        weights->type == GGML_TYPE_F32 &&
+        ids->type == GGML_TYPE_I32 &&
+        logits->ne[2] == 1 && logits->ne[3] == 1 &&
+        ids->ne[2] == 1 && ids->ne[3] == 1 &&
+        weights_shape_ok &&
+        ggml_is_contiguous(logits) &&
+        ggml_is_contiguous(weights) &&
+        ids->nb[0] == sizeof(int32_t) &&
+        (ids->nb[1] % sizeof(int32_t)) == 0;
+
+    if (use_fast_256_8) {
+        auto pipeline = ggml_metal_library_get_pipeline_topk_moe_256_8(lib);
+        const int nsg = (n_tokens <= 4) ? (int) n_tokens : 1;
+        const int gx  = (n_tokens <= 4) ? 1 : (int) n_tokens;
+        const int tew = pipeline.pipeline ? ggml_metal_pipeline_thread_execution_width(pipeline) : 0;
+        const int max_threads = pipeline.pipeline ? ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) : 0;
+
+        if (pipeline.pipeline != nullptr &&
+            tew == 32 &&
+            max_threads >= nsg * 32 &&
+            pipeline.smem <= props_dev->max_theadgroup_memory_size) {
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(logits),  1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),     3);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) gx, 1, 1, 32, (uint32_t) nsg, 1);
+
+            ctx->count_fusions(fusion);
+
+            if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+                GGML_LOG_DEBUG("%s: fuse: SOFT_MAX + ARGSORT + GET_ROWS (256->8 fast, gx=%d, nsg=%d)\n",
+                        __func__, gx, nsg);
+            }
+
+            return n_fuse;
+        }
+    }
+
     auto pipeline = ggml_metal_library_get_pipeline_topk_moe(lib, (int32_t) n_expert, (int32_t) n_expert_used,
             with_norm, gating, prob_bias != nullptr);
 
