@@ -981,6 +981,228 @@ static bool ggml_metal_fusion_check_moe_reduce(
     return true;
 }
 
+static bool ggml_metal_fusion_moe_gu_disabled() {
+    static const bool disabled =
+        std::getenv("GGML_METAL_FUSION_MOE_GU_DISABLE") != nullptr &&
+        std::atoi(std::getenv("GGML_METAL_FUSION_MOE_GU_DISABLE")) != 0;
+    return disabled;
+}
+
+// MUL_MAT_ID(up/gate) + MUL_MAT_ID(gate/up) + GLU(SWIGLU) for Q4_K, Q5_K, IQ4_XS (ne21 <= 8).
+// Supports both DFS orders ({up, gate, GLU} and {gate, up, GLU}) using glu->src[0] as gate
+// and glu->src[1] as up. Strict STRUCTURAL vs FULL purity for fcache.
+static bool ggml_metal_fusion_check_moe_gate_up_swiglu(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_fusion_moe_gu_disabled()) {
+        return false;
+    }
+
+    const ggml_tensor * mm0 = nodes[0];
+    const ggml_tensor * mm1 = nodes[1];
+    const ggml_tensor * glu = nodes[2];
+
+    if (mm0->op != GGML_OP_MUL_MAT_ID || mm1->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+
+    if (mm0->view_src != nullptr || mm1->view_src != nullptr || glu->view_src != nullptr) {
+        return false;
+    }
+
+    if ((mm0->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || (mm1->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return false;
+    }
+
+    if ((mm0->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        (mm1->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        (glu->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+
+    const int raw_idxs[3] = {
+        node_idxs[idx + 0],
+        node_idxs[idx + 1],
+        node_idxs[idx + 2],
+    };
+    const int outputs[1] = { raw_idxs[2] };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 3, fusion->ops.data(), outputs, 1)) {
+        return false;
+    }
+
+    // Reject LoRA ADD or any extra consumer on gate or up matmul outputs.
+    if (ggml_node_get_use_count(gf, raw_idxs[0]) != 1 ||
+        ggml_node_get_use_count(gf, raw_idxs[1]) != 1) {
+        return false;
+    }
+
+    if (glu->src[0] == nullptr || glu->src[1] == nullptr) {
+        return false;
+    }
+    if (!((glu->src[0] == mm0 && glu->src[1] == mm1) ||
+          (glu->src[0] == mm1 && glu->src[1] == mm0))) {
+        return false;
+    }
+
+    if (ggml_get_op_params_i32(glu, 0) != GGML_GLU_OP_SWIGLU ||
+        ggml_get_op_params_i32(glu, 1) != 0) {
+        return false;
+    }
+
+    if (ggml_get_src_scale(mm0, 0) != nullptr || ggml_get_src_scale(mm0, 1) != nullptr ||
+        ggml_get_src_scale(mm1, 0) != nullptr || ggml_get_src_scale(mm1, 1) != nullptr) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(mm0, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
+        ggml_get_op_params_i32(mm1, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+
+    // Explicit gate vs up binding from GLU inputs (never rely on DFS order).
+    const ggml_tensor * mm_gate = glu->src[0];
+    const ggml_tensor * mm_up   = glu->src[1];
+
+    const ggml_tensor * w_gate = mm_gate->src[0];
+    const ggml_tensor * w_up   = mm_up->src[0];
+    const ggml_tensor * src1   = mm_gate->src[1];
+    const ggml_tensor * ids    = mm_gate->src[2];
+
+    if (!w_gate || !w_up || !src1 || !ids) {
+        return false;
+    }
+    if (mm_up->src[1] != src1 || mm_up->src[2] != ids) {
+        return false;
+    }
+
+    auto views_any = [&](const ggml_tensor * t) {
+        for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+            if (cur == mm0 || cur == mm1 || cur == glu) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (views_any(w_gate) || views_any(w_up) || views_any(src1) || views_any(ids)) {
+        return false;
+    }
+
+    const ggml_type t0 = w_gate->type;
+    if (w_up->type != t0) {
+        return false;
+    }
+    if (t0 != GGML_TYPE_Q4_K && t0 != GGML_TYPE_Q5_K && t0 != GGML_TYPE_IQ4_XS) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        mm_gate->type != GGML_TYPE_F32 || mm_up->type != GGML_TYPE_F32 ||
+        glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (ggml_is_transposed(w_gate) || ggml_is_transposed(w_up) || ggml_is_transposed(src1)) {
+        return false;
+    }
+
+    const size_t ts0 = ggml_type_size(t0);
+    if (w_gate->nb[0] != ts0 || w_up->nb[0] != ts0 ||
+        src1->nb[0] != sizeof(float) || ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    const int64_t ne00 = w_gate->ne[0];
+    const int64_t ne01 = w_gate->ne[1];
+    const int64_t ne02 = w_gate->ne[2];
+    if (w_up->ne[0] != ne00 || w_up->ne[1] != ne01 || w_up->ne[2] != ne02 ||
+        w_gate->ne[3] != 1 || w_up->ne[3] != 1) {
+        return false;
+    }
+    const int64_t blck = ggml_blck_size(t0);
+    if (ne00 < blck || ne00 > INT32_MAX || (ne00 % blck) != 0) {
+        return false;
+    }
+    if (ne01 <= 0 || ne01 > INT32_MAX - 8 || ne02 <= 0 || ne02 > INT32_MAX) {
+        return false;
+    }
+
+    if (w_gate->nb[1] != w_up->nb[1] || w_gate->nb[2] != w_up->nb[2]) {
+        return false;
+    }
+    if (w_gate->nb[1] < ggml_row_size(t0, ne00) || (w_gate->nb[1] % ts0) != 0) {
+        return false;
+    }
+    if (ne02 > 1 && w_gate->nb[2] < (uint64_t) ne01 * w_gate->nb[1]) {
+        return false;
+    }
+
+    const int64_t ne20 = ids->ne[0];
+    const int64_t ne21 = ids->ne[1];
+    // Allow ne21 == 0 in STRUCTURAL mode so empty graphs pack identically to non-empty ones.
+    if (ne20 <= 0 || ne20 > INT32_MAX || ne21 < 0 || ne21 > 8 ||
+        ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return false;
+    }
+    if (ne21 > 1 && (ids->nb[1] < (uint64_t) ne20 * sizeof(int32_t) || (ids->nb[1] % sizeof(int32_t)) != 0)) {
+        return false;
+    }
+
+    if (src1->ne[0] != ne00 || src1->ne[1] != 1 || src1->ne[2] != ne21 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(src1) || (ne21 > 1 && (src1->nb[2] % 16) != 0)) {
+        return false;
+    }
+
+    if (mm_gate->ne[0] != ne01 || mm_gate->ne[1] != ne20 || mm_gate->ne[2] != ne21 || mm_gate->ne[3] != 1 ||
+        !ggml_are_same_shape(mm_gate, mm_up) || !ggml_are_same_shape(mm_gate, glu)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(mm_gate) || !ggml_is_contiguous(mm_up) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+
+    // STRUCTURAL mode ends here: zero ->data or overlap checks.
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    if (ne21 < 1) {
+        return false;
+    }
+    if (!w_gate->data || !w_up->data || !src1->data || !ids->data || !glu->data) {
+        return false;
+    }
+
+    // Alignment guards match actual vector loads (ushort4/uint2 = 8B, float4 = 16B, int32/float = 4B).
+    if ((((uintptr_t) w_gate->data) % 8) != 0 || (((uintptr_t) w_up->data) % 8) != 0 ||
+        (w_gate->nb[1] % 8) != 0 || (w_gate->nb[2] % 8) != 0) {
+        return false;
+    }
+    if ((((uintptr_t) src1->data) % 16) != 0 || (ne21 > 1 && (src1->nb[2] % 16) != 0)) {
+        return false;
+    }
+    if ((((uintptr_t) ids->data) % sizeof(int32_t)) != 0 ||
+        (ne21 > 1 && (ids->nb[1] % sizeof(int32_t)) != 0)) {
+        return false;
+    }
+    if ((((uintptr_t) glu->data) % sizeof(float)) != 0) {
+        return false;
+    }
+
+    // Virtual-span alias guards: dst must not overlap any external input.
+    if (ggml_metal_fusion_overlap(glu, w_gate) ||
+        ggml_metal_fusion_overlap(glu, w_up)   ||
+        ggml_metal_fusion_overlap(glu, src1)   ||
+        ggml_metal_fusion_overlap(glu, ids)) {
+        return false;
+    }
+
+    return true;
+}
+
 // true if t is or views a tensor in a buffer marked as weights, such as a bias; the model loader marks its buffers before
 // any graph is optimized, and tensors in unmarked or not yet allocated buffers count as non-weights in both phases
 static bool ggml_metal_tensor_is_weight(const struct ggml_tensor * t) {
@@ -3158,6 +3380,10 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
 };
 
+static const std::vector<ggml_op> ops_moe_gate_up_swiglu = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU
+};
+
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_mul_mat_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_mul_mat_gdn_ba_gate_first = {
@@ -3243,6 +3469,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_6, {}, true, ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_7, {}, true, ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_8, {}, true, ggml_metal_fusion_check_moe_reduce },
+    { GGML_METAL_FUSION_MOE_GATE_UP_SWIGLU, ops_moe_gate_up_swiglu, {}, true, ggml_metal_fusion_check_moe_gate_up_swiglu },
 
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
@@ -3431,6 +3658,10 @@ void ggml_metal_fusion_add_alloc_deps(
             }
             if (fusion.id == GGML_METAL_FUSION_NORM_SCALE_PAIR &&
                 ggml_metal_fusion_qk_norm_disabled()) {
+                continue;
+            }
+            if (fusion.id == GGML_METAL_FUSION_MOE_GATE_UP_SWIGLU &&
+                ggml_metal_fusion_moe_gu_disabled()) {
                 continue;
             }
             if ((int) fusion.ops.size() <= best_ops) {

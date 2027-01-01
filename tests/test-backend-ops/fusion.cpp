@@ -2573,11 +2573,46 @@ struct test_mul_mat_pair_q8_0 : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_PAIR_Q8_0";
+// Fused MoE gate_exps + up_exps + SWIGLU (Q4_K, Q5_K, IQ4_XS, ne21 <= 8)
+struct test_moe_gate_up_swiglu : public test_case {
+    enum variant {
+        UP_FIRST = 0,        // DFS order matching qwen4exp: {up, gate, GLU(gate, up)}
+        GATE_FIRST,          // DFS order: {gate, up, GLU(gate, up)}
+        STRIDED_IDS,         // ids is a strided view (nb1 = 256 * sizeof(int32_t))
+        MASKED_IDS,          // ids contains -1 entries (must write 0.0f)
+        NEG_SWAPPED_GLU,     // glu op_params[1] != 0 -> must reject fusion
+        NEG_MULTI_USE_GATE,  // extra consumer on gate matmul -> must reject fusion
+        NEG_MULTI_USE_UP,    // extra consumer on up matmul -> must reject fusion
+        NEG_LORA_ADD_GATE,   // LoRA ADD on gate matmul -> must reject fusion
+        NEG_LORA_ADD_UP,     // LoRA ADD on up matmul -> must reject fusion
+        NEG_ALIASED_DST,     // glu view_src aliases src1 -> must reject fusion
+        NEG_UNALIGNED_SRC1,  // +4B misaligned src1 pointer -> must fall back cleanly
+    };
+
+    const ggml_type type;
+    const int64_t   ne00;
+    const int64_t   ne01;
+    const int64_t   ne02;
+    const int64_t   ne20;
+    const int64_t   ne21;
+    const variant   mode;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_moe_gate_up_swiglu(
+            ggml_type type, int64_t ne00, int64_t ne01, int64_t ne02,
+            int64_t ne20, int64_t ne21, variant mode = UP_FIRST)
+        : type(type), ne00(ne00), ne01(ne01), ne02(ne02), ne20(ne20), ne21(ne21), mode(mode) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_GATE_UP_SWIGLU";
     }
 
     std::string vars() override {
         const int mode_i = (int) mode;
         return VARS_TO_STR8(ne00, ne01, ne11, ne02, ne03, r2, r3, mode_i);
+        return VARS_TO_STR7(type, ne00, ne01, ne02, ne20, ne21, mode_i);
     }
 
     double max_nmse_err() override { return 5e-4; }
@@ -2690,6 +2725,118 @@ struct test_mul_mat_pair_q8_0 : public test_case {
         verify.push_back(op0);
         verify.push_back(op1);
         return op1;
+
+        ggml_tensor * w_gate = ggml_new_tensor_3d(ctx, type, ne00, ne01, ne02);
+        ggml_tensor * w_up   = ggml_new_tensor_3d(ctx, type, ne00, ne01, ne02);
+        ggml_set_name(w_gate, "w_gate");
+        ggml_set_name(w_up,   "w_up");
+
+        ggml_tensor * src1 = nullptr;
+        if (mode == NEG_UNALIGNED_SRC1) {
+            ggml_tensor * x_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne00 * ne21 + 4);
+            ggml_set_name(x_base, "x_base");
+            src1 = ggml_view_3d(ctx, x_base, ne00, 1, ne21,
+                    (size_t) ne00 * sizeof(float),
+                    (size_t) ne00 * sizeof(float),
+                    sizeof(float));
+            if (gf) {
+                ggml_build_forward_expand(gf, src1);
+            }
+        } else {
+            src1 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne00, 1, ne21);
+        }
+        ggml_set_name(src1, "src1");
+
+        ggml_tensor * ids = nullptr;
+        if (mode == STRIDED_IDS) {
+            const int64_t id_stride = std::max<int64_t>(256, ne20 * 2);
+            ggml_tensor * ids_base = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, id_stride, ne21);
+            ggml_set_name(ids_base, "ids_base");
+            ids = ggml_view_2d(ctx, ids_base, ne20, ne21, ids_base->nb[1], 0);
+            if (gf) {
+                ggml_build_forward_expand(gf, ids);
+            }
+        } else {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ne20, ne21);
+        }
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * mm_up   = nullptr;
+        ggml_tensor * mm_gate = nullptr;
+        if (mode == GATE_FIRST) {
+            mm_gate = ggml_mul_mat_id(ctx, w_gate, src1, ids);
+            mm_up   = ggml_mul_mat_id(ctx, w_up,   src1, ids);
+            if (gf) {
+                ggml_build_forward_expand(gf, mm_gate);
+                ggml_build_forward_expand(gf, mm_up);
+            }
+        } else {
+            mm_up   = ggml_mul_mat_id(ctx, w_up,   src1, ids);
+            mm_gate = ggml_mul_mat_id(ctx, w_gate, src1, ids);
+            if (gf) {
+                ggml_build_forward_expand(gf, mm_up);
+                ggml_build_forward_expand(gf, mm_gate);
+            }
+        }
+        ggml_set_name(mm_gate, "mm_gate");
+        ggml_set_name(mm_up,   "mm_up");
+
+        ggml_tensor * g_use = mm_gate;
+        ggml_tensor * u_use = mm_up;
+        if (mode == NEG_LORA_ADD_GATE) {
+            ggml_tensor * lora = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne01, ne20, ne21);
+            ggml_set_name(lora, "lora_gate");
+            g_use = ggml_add(ctx, mm_gate, lora);
+        } else if (mode == NEG_LORA_ADD_UP) {
+            ggml_tensor * lora = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne01, ne20, ne21);
+            ggml_set_name(lora, "lora_up");
+            u_use = ggml_add(ctx, mm_up, lora);
+        }
+
+        ggml_tensor * glu = nullptr;
+        if (mode == NEG_ALIASED_DST) {
+            GGML_ASSERT(ne00 == ne01 * ne20);
+            glu = ggml_view_3d(ctx, src1, ne01, ne20, ne21,
+                    (size_t) ne01 * sizeof(float),
+                    (size_t) ne01 * ne20 * sizeof(float), 0);
+            glu->op     = GGML_OP_GLU;
+            glu->src[0] = g_use;
+            glu->src[1] = u_use;
+            const int32_t glu_params[2] = { (int32_t) GGML_GLU_OP_SWIGLU, 0 };
+            memcpy(glu->op_params, glu_params, sizeof(glu_params));
+        } else {
+            glu = ggml_swiglu_split(ctx, g_use, u_use);
+            if (mode == NEG_SWAPPED_GLU) {
+                const int32_t swp = 1;
+                memcpy((char *) glu->op_params + sizeof(int32_t), &swp, sizeof(swp));
+            }
+        }
+        ggml_set_name(glu, "glu");
+        ggml_set_output(glu);
+        if (gf) {
+            ggml_build_forward_expand(gf, glu);
+        }
+        verify.push_back(glu);
+
+        if (mode == NEG_MULTI_USE_GATE) {
+            ggml_tensor * extra = ggml_scale(ctx, mm_gate, 0.5f);
+            ggml_set_name(extra, "gate_extra");
+            ggml_set_output(extra);
+            if (gf) {
+                ggml_build_forward_expand(gf, extra);
+            }
+            verify.push_back(extra);
+        } else if (mode == NEG_MULTI_USE_UP) {
+            ggml_tensor * extra = ggml_scale(ctx, mm_up, 0.5f);
+            ggml_set_name(extra, "up_extra");
+            ggml_set_output(extra);
+            if (gf) {
+                ggml_build_forward_expand(gf, extra);
+            }
+            verify.push_back(extra);
+        }
+
+        return glu;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -2698,6 +2845,29 @@ struct test_mul_mat_pair_q8_0 : public test_case {
                 continue;
             }
             init_tensor_uniform(t, -1.0f, 1.0f);
+            if (t->type == GGML_TYPE_I32) {
+                const int64_t stride = t->ne[0];
+                const int64_t rows   = t->ne[1];
+                std::vector<int32_t> ids(stride * rows, 9999);
+                for (int64_t r = 0; r < rows; ++r) {
+                    for (int64_t c = 0; c < ne20; ++c) {
+                        int32_t v = (int32_t) ((r * 7 + c * 5 + 3) % ne02);
+                        // Mix duplicate and distinct experts across tokens.
+                        if (r > 0 && (c % 3) == 0) {
+                            v = (int32_t) ((c * 5 + 3) % ne02);
+                        }
+                        if (mode == MASKED_IDS && ((r + c) % 3) == 1) {
+                            v = -1;
+                        }
+                        ids[r * stride + c] = v;
+                    }
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+            } else if (ggml_is_quantized(t->type)) {
+                init_tensor_uniform(t, -0.3f, 0.3f);
+            } else {
+                init_tensor_uniform(t, -0.8f, 0.8f);
+            }
         }
     }
 };
@@ -7240,6 +7410,32 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_pair_q8_0( 512, 256, t, V::NEG_CONCURRENT_RAW));
         }
     }
+    // MOE_GATE_UP_SWIGLU: fused Q4_K/Q5_K/IQ4_XS MUL_MAT_ID(up/gate) + GLU(SWIGLU)
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS }) {
+        for (int64_t nt : { 1, 3, 4, 5, 8 }) {
+            test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, nt, test_moe_gate_up_swiglu::UP_FIRST));
+        }
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::GATE_FIRST));
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 256, 1,  16, 8, 4, test_moe_gate_up_swiglu::UP_FIRST)); // sgitg>=1 early exit before barrier
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 256, 3,  16, 8, 8, test_moe_gate_up_swiglu::UP_FIRST)); // odd ne01 NR0=2 tail
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 256, 65, 16, 8, 5, test_moe_gate_up_swiglu::GATE_FIRST)); // multi-TG odd ne01
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::STRIDED_IDS));
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::MASKED_IDS));
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, 9, test_moe_gate_up_swiglu::UP_FIRST)); // T=9 > 8 (must reject)
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::NEG_SWAPPED_GLU));
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::NEG_MULTI_USE_GATE));
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::NEG_MULTI_USE_UP));
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::NEG_LORA_ADD_GATE));
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::NEG_LORA_ADD_UP));
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 256, 32, 16, 8, 4, test_moe_gate_up_swiglu::NEG_ALIASED_DST));
+        test_cases.emplace_back(new test_moe_gate_up_swiglu(t, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::NEG_UNALIGNED_SRC1));
+    }
+    // Real Q5_K standalone nsg=2 shape (rg2 path) & unsupported type (Q6_K)
+    test_cases.emplace_back(new test_moe_gate_up_swiglu(GGML_TYPE_Q5_K, 512, 512, 16, 8, 4, test_moe_gate_up_swiglu::NEG_LORA_ADD_GATE));
+    test_cases.emplace_back(new test_moe_gate_up_swiglu(GGML_TYPE_Q5_K, 2048, 512, 16, 8, 4, test_moe_gate_up_swiglu::UP_FIRST));
+    test_cases.emplace_back(new test_moe_gate_up_swiglu(GGML_TYPE_Q4_K, 2048, 512, 16, 8, 8, test_moe_gate_up_swiglu::UP_FIRST));
+    test_cases.emplace_back(new test_moe_gate_up_swiglu(GGML_TYPE_IQ4_XS, 2048, 512, 16, 8, 4, test_moe_gate_up_swiglu::UP_FIRST));
+    test_cases.emplace_back(new test_moe_gate_up_swiglu(GGML_TYPE_Q6_K, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::UP_FIRST));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
