@@ -9,12 +9,14 @@ extern "C" {
 typedef struct ggml_metal_op * ggml_metal_op_t;
 
 struct ggml_metal_fusion; // forward decl (ggml-metal-device.h)
+struct ggml_metal_fusion_cache_chunk;
 
 ggml_metal_op_t ggml_metal_op_init(
         ggml_metal_device_t dev,
         ggml_metal_cmd_buf_t cmd_buf,
         struct ggml_cgraph * gf,
         struct ggml_metal_fusion_info * finfo,
+        struct ggml_metal_fusion_cache_chunk * fcache_chunk,
         int  idx_start,
         int  idx_end,
         bool use_concurrency,

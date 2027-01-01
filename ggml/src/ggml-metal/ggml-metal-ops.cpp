@@ -38,6 +38,7 @@ struct ggml_metal_op {
         ggml_metal_cmd_buf_t cmd_buf,
         ggml_cgraph * gf,
         ggml_metal_fusion_info * finfo,
+        ggml_metal_fusion_cache_chunk * fcache_chunk,
         int  idx_start,
         int  idx_end,
         bool use_concurrency,
@@ -48,6 +49,7 @@ struct ggml_metal_op {
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
         this->finfo           = finfo;
+        this->fcache_chunk    = fcache_chunk;
         this->idx_start       = idx_start;
         this->idx_end         = idx_end;
         this->use_concurrency = use_concurrency;
@@ -55,15 +57,22 @@ struct ggml_metal_op {
         this->debug_graph     = debug_graph;
         this->gf              = gf;
 
-        idxs.reserve((size_t) std::max(0, idx_end - idx_start));
+        if (fcache_chunk != nullptr) {
+            idxs_ptr = ggml_metal_fusion_cache_chunk_idxs(fcache_chunk, &n_idxs_val);
+        } else {
+            idxs_owned.reserve((size_t) std::max(0, idx_end - idx_start));
 
-        // filter empty nodes
-        // TODO: this can be removed when the allocator starts filtering them earlier
-        //       https://github.com/ggml-org/llama.cpp/pull/16130#issuecomment-3327905830
-        for (int i = idx_start; i < idx_end; i++) {
-            if (!ggml_op_is_empty(gf->nodes[i]->op) && !ggml_is_empty(gf->nodes[i])) {
-                idxs.push_back(i);
+            // filter empty nodes
+            // TODO: this can be removed when the allocator starts filtering them earlier
+            //       https://github.com/ggml-org/llama.cpp/pull/16130#issuecomment-3327905830
+            for (int i = idx_start; i < idx_end; i++) {
+                if (!ggml_op_is_empty(gf->nodes[i]->op) && !ggml_is_empty(gf->nodes[i])) {
+                    idxs_owned.push_back(i);
+                }
             }
+
+            idxs_ptr   = idxs_owned.data();
+            n_idxs_val = (int) idxs_owned.size();
         }
     }
 
@@ -74,12 +83,12 @@ struct ggml_metal_op {
     }
 
     int n_nodes() const {
-        return idxs.size();
+        return n_idxs_val;
     }
 
     ggml_tensor * node(int i) const {
-        assert(i >= 0 && i < (int) idxs.size());
-        return ggml_graph_node(gf, idxs[i]);
+        assert(i >= 0 && i < n_idxs_val);
+        return ggml_graph_node(gf, idxs_ptr[i]);
     }
 
     // consult the fusion table for the longest pattern starting at i0
@@ -88,7 +97,29 @@ struct ggml_metal_op {
         assert(use_fusion());
         assert(i0 >= 0 && i0 < n_nodes());
 
-        return ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, n_out);
+        if (fcache_chunk != nullptr) {
+            if (mode == GGML_METAL_FUSION_FULL && last_full_idx == i0) {
+                *n_out = last_full_n;
+                return last_full_fusion;
+            }
+
+            const ggml_metal_fusion * res = ggml_metal_fusion_next_cached(
+                    fcache_chunk, gf, idxs_ptr, n_idxs_val, i0, mode, n_out);
+
+            if (mode == GGML_METAL_FUSION_FULL) {
+                last_full_idx    = i0;
+                last_full_fusion = res;
+                last_full_n      = *n_out;
+            }
+
+            return res;
+        }
+
+        return ggml_metal_fusion_next(gf, idxs_ptr, n_idxs_val, i0, mode, n_out);
+    }
+
+    void reset_step_fusion_memo() {
+        last_full_idx = -1;
     }
 
     // whether to attempt fusion; the toggle lives in the shared fusion debugging context owned
@@ -110,6 +141,9 @@ struct ggml_metal_op {
     // shared fusion debugging context
     ggml_metal_fusion_info * finfo;
 
+    // optional per-chunk structural fusion cache (NULL when disabled)
+    ggml_metal_fusion_cache_chunk * fcache_chunk;
+
     bool use_concurrency;
     bool use_capture;
 
@@ -120,8 +154,8 @@ struct ggml_metal_op {
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> deferred_indexer_fill;
 
     int get_raw_idx(int i) const {
-        assert(i >= 0 && i < (int) idxs.size());
-        return idxs[i];
+        assert(i >= 0 && i < n_idxs_val);
+        return idxs_ptr[i];
     }
 
     int get_idx_end() const {
@@ -138,8 +172,15 @@ private:
     int idx_start;
     int idx_end;
 
-    // non-empty node indices
-    std::vector<int> idxs;
+    // non-empty node indices (borrowed from fcache_chunk when enabled, else idxs_owned)
+    const int *      idxs_ptr   = nullptr;
+    int              n_idxs_val = 0;
+    std::vector<int> idxs_owned;
+
+    // intra-step FULL memo scoped strictly to a single ggml_metal_op_encode_impl(ctx, idx) call
+    mutable int                       last_full_idx    = -1;
+    mutable const ggml_metal_fusion * last_full_fusion = nullptr;
+    mutable int                       last_full_n      = 1;
 };
 
 ggml_metal_op_t ggml_metal_op_init(
@@ -147,6 +188,7 @@ ggml_metal_op_t ggml_metal_op_init(
         ggml_metal_cmd_buf_t cmd_buf,
         ggml_cgraph * gf,
         ggml_metal_fusion_info * finfo,
+        ggml_metal_fusion_cache_chunk * fcache_chunk,
         int idx_start,
         int idx_end,
         bool use_concurrency,
@@ -157,6 +199,7 @@ ggml_metal_op_t ggml_metal_op_init(
         cmd_buf,
         gf,
         finfo,
+        fcache_chunk,
         idx_start,
         idx_end,
         use_concurrency,
@@ -203,6 +246,8 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
 }
 
 static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+    ctx->reset_step_fusion_memo();
+
     struct ggml_tensor * node = ctx->node(idx);
 
     //GGML_LOG_INFO("%s: encoding node %3d, op = %8s\n", __func__, idx, ggml_op_name(node->op));

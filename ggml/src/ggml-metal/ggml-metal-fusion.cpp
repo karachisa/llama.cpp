@@ -3045,3 +3045,563 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
     // map the matched non-empty nodes back to the raw index span (views are included)
     return idxs[i_f - 1] - idx + 1;
 }
+
+// ---- structural fusion and chunk boundary cache ---------------------------
+
+static constexpr int GGML_METAL_FUSION_CACHE_MAX_ENTRIES = 8;
+
+struct ggml_metal_fusion_cache_node {
+    int16_t fusion_idx; // -2 = uncomputed, -1 = no structural match, >= 0 = index in ggml_metal_fusions
+    uint8_t n_ops;      // matched non-empty op count when fusion_idx >= 0
+    uint8_t flags;      // bit 0: do not trust cached negative (ADD+ADD buffer-equality edge case)
+};
+
+struct ggml_metal_fusion_cache_chunk {
+    int i0 = 0;
+    int i1 = 0;
+
+    // filtered non-empty node indices in [i0, i1) matching ggml_metal_op constructor
+    std::vector<int> idxs;
+
+    // lazy per-index STRUCTURAL match cache (1:1 with idxs)
+    std::vector<ggml_metal_fusion_cache_node> nodes;
+};
+
+struct ggml_metal_fusion_cache_entry {
+    bool     valid    = false;
+    uint64_t uid      = 0;
+    uint64_t hash_lo  = 0;
+    uint64_t hash_hi  = 0;
+    uint64_t last_use = 0;
+
+    int n_nodes    = 0;
+    int chunk_mode = 0;
+    int param0     = 0;
+    int param1     = 0;
+
+    bool cb_starts_ready = false;
+    std::vector<int> cb_starts;
+
+    std::vector<ggml_metal_fusion_cache_chunk> chunks;
+};
+
+struct ggml_metal_fcache_id_map {
+    struct entry {
+        const ggml_tensor * key = nullptr;
+        int32_t             id  = 0;
+        uint32_t            gen = 0;
+    };
+
+    std::vector<entry> table;
+    size_t             count    = 0;
+    uint32_t           gen      = 0;
+    int32_t            next_ext = 0;
+
+    static inline size_t ptr_hash(const ggml_tensor * p) {
+        uint64_t x = (uint64_t) (uintptr_t) p;
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        return (size_t) x;
+    }
+
+    void reset(int n_nodes) {
+        size_t min_cap = 64;
+        const size_t want = (size_t) std::max(n_nodes, 0) * 3;
+        while (min_cap < want) {
+            min_cap <<= 1;
+        }
+
+        if (table.size() < min_cap) {
+            table.assign(min_cap, entry {});
+            gen = 1;
+        } else if (gen == UINT32_MAX) {
+            for (entry & e : table) {
+                e.gen = 0;
+            }
+            gen = 1;
+        } else {
+            ++gen;
+        }
+
+        count    = 0;
+        next_ext = 0;
+    }
+
+    void grow() {
+        const size_t new_cap = table.empty() ? 64 : table.size() * 2;
+        std::vector<entry> next(new_cap);
+        const size_t mask = new_cap - 1;
+
+        for (const entry & e : table) {
+            if (e.gen != gen) {
+                continue;
+            }
+            size_t slot = ptr_hash(e.key) & mask;
+            while (next[slot].gen == 1) {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = entry { e.key, e.id, 1 };
+        }
+
+        table.swap(next);
+        gen = 1;
+    }
+
+    void insert_node(const ggml_tensor * p, int32_t node_idx) {
+        if (!p) {
+            return;
+        }
+        if ((count + 1) * 2 >= table.size()) {
+            grow();
+        }
+        const size_t mask = table.size() - 1;
+        size_t slot = ptr_hash(p) & mask;
+        while (table[slot].gen == gen) {
+            if (table[slot].key == p) {
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+        table[slot] = entry { p, node_idx, gen };
+        ++count;
+    }
+
+    int32_t get_or_assign_ext(const ggml_tensor * p) {
+        GGML_ASSERT(p != nullptr);
+        if ((count + 1) * 2 >= table.size()) {
+            grow();
+        }
+        const size_t mask = table.size() - 1;
+        size_t slot = ptr_hash(p) & mask;
+        while (table[slot].gen == gen) {
+            if (table[slot].key == p) {
+                return table[slot].id;
+            }
+            slot = (slot + 1) & mask;
+        }
+        const int32_t id = -(next_ext + 1);
+        ++next_ext;
+        table[slot] = entry { p, id, gen };
+        ++count;
+        return id;
+    }
+};
+
+struct ggml_metal_fusion_cache {
+    uint64_t clock = 0;
+    ggml_metal_fusion_cache_entry entries[GGML_METAL_FUSION_CACHE_MAX_ENTRIES];
+    ggml_metal_fcache_id_map      id_map;
+};
+
+static inline uint64_t ggml_metal_fcache_mix64(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 31;
+    return h;
+}
+
+// Mirrors static ggml_is_constant() in ggml.c (used by ggml_can_fuse_subgraph_ext).
+static inline bool ggml_metal_fcache_is_constant(const ggml_tensor * t) {
+    return t->buffer != nullptr &&
+           ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+           (t->flags & GGML_TENSOR_FLAG_PARAM) == 0;
+}
+
+// Compute a 128-bit strictly address-independent structural fingerprint for graphs without a
+// scheduler uid (gf->uid == 0). Maps in-graph nodes to canonical indices [0, n_nodes) and
+// external tensors to deterministic sequential ordinals -(ext_id + 1), never hashing raw
+// pointer values or pointer deltas.
+static void ggml_metal_fusion_hash_graph(
+        const ggml_cgraph        * gf,
+        ggml_metal_fcache_id_map & id_map,
+        uint64_t                 * lo_out,
+        uint64_t                 * hi_out) {
+    uint64_t h0 = 0x243f6a8885a308d3ULL ^ (uint64_t) gf->n_nodes;
+    uint64_t h1 = 0x13198a2e03707344ULL ^ ((uint64_t) gf->n_nodes << 32);
+
+    id_map.reset(gf->n_nodes);
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        id_map.insert_node(gf->nodes[i], (int32_t) i);
+    }
+
+    auto mix_dims = [&](const ggml_tensor * x) {
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            h0 = ggml_metal_fcache_mix64(h0, (uint64_t) x->ne[d]);
+            h1 = ggml_metal_fcache_mix64(h1, (uint64_t) x->nb[d]);
+        }
+    };
+
+    auto mix_view_chain = [&](const ggml_tensor * start, uint64_t tag) {
+        uint64_t hops = 0;
+        for (const ggml_tensor * v = start; v != nullptr; v = v->view_src) {
+            const int32_t vid = id_map.get_or_assign_ext(v);
+            const uint64_t vmeta0 =
+                ((uint64_t) (uint32_t) v->op) |
+                ((uint64_t) (uint32_t) v->type << 16) |
+                ((uint64_t) (ggml_metal_fcache_is_constant(v) ? 1ULL : 0ULL) << 32) |
+                ((uint64_t) (ggml_metal_tensor_is_weight(v) ? 1ULL : 0ULL) << 33);
+            const uint64_t vmeta1 =
+                ((uint64_t) (uint32_t) v->flags) |
+                ((uint64_t) (uint32_t) vid << 32);
+
+            h0 = ggml_metal_fcache_mix64(h0, vmeta0);
+            h1 = ggml_metal_fcache_mix64(h1, vmeta1);
+            h0 = ggml_metal_fcache_mix64(h0, (uint64_t) (int64_t) vid);
+            h1 = ggml_metal_fcache_mix64(h1, (uint64_t) v->view_offs);
+            h0 = ggml_metal_fcache_mix64(h0, tag + hops);
+            mix_dims(v);
+            ++hops;
+        }
+        h0 = ggml_metal_fcache_mix64(h0, tag ^ (hops + 1ULL));
+        h1 = ggml_metal_fcache_mix64(h1, (tag >> 32) ^ ((hops + 1ULL) << 32));
+    };
+
+    const ggml_tensor * prev_non_empty = nullptr;
+
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const ggml_tensor * t = gf->nodes[i];
+
+        const uint64_t meta0 =
+            ((uint64_t) (uint32_t) t->op) |
+            ((uint64_t) (uint32_t) t->type << 16) |
+            ((uint64_t) (ggml_metal_fcache_is_constant(t) ? 1ULL : 0ULL) << 32) |
+            ((uint64_t) (ggml_metal_tensor_is_weight(t) ? 1ULL : 0ULL) << 33);
+        const uint64_t meta1 =
+            ((uint64_t) (uint32_t) ggml_node_get_use_count(gf, i)) |
+            ((uint64_t) (uint32_t) t->flags << 32);
+
+        h0 = ggml_metal_fcache_mix64(h0, meta0);
+        h1 = ggml_metal_fcache_mix64(h1, meta1);
+        h0 = ggml_metal_fcache_mix64(h0, (uint64_t) i);
+
+        mix_dims(t);
+
+        h0 = ggml_metal_fcache_mix64(h0, (uint64_t) t->view_offs);
+
+        uint64_t params64[GGML_MAX_OP_PARAMS / sizeof(uint64_t)];
+        memcpy(params64, t->op_params, sizeof(params64));
+        for (size_t k = 0; k < sizeof(params64) / sizeof(params64[0]); ++k) {
+            if (params64[k] != 0) {
+                h0 = ggml_metal_fcache_mix64(h0, params64[k]);
+                h1 = ggml_metal_fcache_mix64(h1, (uint64_t) (k + 1));
+            }
+        }
+
+        // Walk full view_src chain of node t (matches ggml_can_fuse_subgraph_ext).
+        mix_view_chain(t->view_src, 0x4e4f444500000000ULL);
+
+        uint64_t src_mask = 0;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = t->src[s];
+            if (!src) {
+                continue;
+            }
+            src_mask |= (1ULL << s);
+
+            const int32_t sid = id_map.get_or_assign_ext(src);
+            const uint64_t smeta0 =
+                ((uint64_t) (uint32_t) s) |
+                ((uint64_t) (uint32_t) src->op << 8) |
+                ((uint64_t) (uint32_t) src->type << 24) |
+                ((uint64_t) (ggml_metal_fcache_is_constant(src) ? 1ULL : 0ULL) << 40) |
+                ((uint64_t) (ggml_metal_tensor_is_weight(src) ? 1ULL : 0ULL) << 41);
+            const uint64_t smeta1 =
+                ((uint64_t) (uint32_t) src->flags) |
+                ((uint64_t) (uint32_t) sid << 32);
+
+            h0 = ggml_metal_fcache_mix64(h0, smeta0);
+            h1 = ggml_metal_fcache_mix64(h1, smeta1);
+            h0 = ggml_metal_fcache_mix64(h0, (uint64_t) (int64_t) sid);
+            h1 = ggml_metal_fcache_mix64(h1, (uint64_t) src->view_offs);
+
+            // External leaf/view tensors may not appear in gf->nodes, so fold their shape/strides too.
+            mix_dims(src);
+
+            // Walk full view_src chain of src so multi-hop views and PARAM/WEIGHTS differences never alias.
+            mix_view_chain(src->view_src, 0x5352435600000000ULL | (uint64_t) s);
+        }
+        h0 = ggml_metal_fcache_mix64(h0, src_mask);
+
+        // ADD_CHAIN checks backend-buffer equality (ba == bb) in STRUCTURAL mode; fold only the
+        // 1-bit equality boolean for consecutive ADD nodes (never raw buffer pointers).
+        if (!ggml_op_is_empty(t->op) && !ggml_is_empty(t)) {
+            if (t->op == GGML_OP_ADD && prev_non_empty && prev_non_empty->op == GGML_OP_ADD) {
+                const bool same_buf = ggml_metal_fusion_same_buffer(
+                        t->src[1], prev_non_empty->src[1], GGML_METAL_FUSION_STRUCTURAL);
+                h0 = ggml_metal_fcache_mix64(h0, same_buf ? 0x11111111ULL : 0x22222222ULL);
+            }
+            prev_non_empty = t;
+        }
+    }
+
+    h0 = ggml_metal_fcache_mix64(h0, h1);
+    h1 = ggml_metal_fcache_mix64(h1, h0);
+
+    *lo_out = h0;
+    *hi_out = h1;
+}
+
+static void ggml_metal_fusion_cache_init_chunk(
+        ggml_metal_fusion_cache_chunk & chunk,
+        const ggml_cgraph             * gf,
+        int                             i0,
+        int                             i1) {
+    chunk.i0 = i0;
+    chunk.i1 = i1;
+    chunk.idxs.clear();
+    chunk.idxs.reserve((size_t) std::max(0, i1 - i0));
+
+    for (int i = i0; i < i1; ++i) {
+        if (!ggml_op_is_empty(gf->nodes[i]->op) && !ggml_is_empty(gf->nodes[i])) {
+            chunk.idxs.push_back(i);
+        }
+    }
+
+    chunk.nodes.assign(chunk.idxs.size(), ggml_metal_fusion_cache_node { -2, 1, 0 });
+}
+
+ggml_metal_fusion_cache * ggml_metal_fusion_cache_init(void) {
+    return new ggml_metal_fusion_cache();
+}
+
+void ggml_metal_fusion_cache_free(ggml_metal_fusion_cache * cache) {
+    delete cache;
+}
+
+ggml_metal_fusion_cache_entry * ggml_metal_fusion_cache_acquire(
+        ggml_metal_fusion_cache * cache,
+        const ggml_cgraph       * gf,
+        int                       chunk_mode,
+        int                       param0,
+        int                       param1) {
+    if (!cache || !gf || gf->n_nodes <= 0) {
+        return nullptr;
+    }
+
+    const uint64_t uid = gf->uid;
+    uint64_t hash_lo = 0;
+    uint64_t hash_hi = 0;
+
+    if (uid == 0) {
+        ggml_metal_fusion_hash_graph(gf, cache->id_map, &hash_lo, &hash_hi);
+    }
+
+    int lru_idx = 0;
+    uint64_t min_use = UINT64_MAX;
+
+    for (int i = 0; i < GGML_METAL_FUSION_CACHE_MAX_ENTRIES; ++i) {
+        ggml_metal_fusion_cache_entry & e = cache->entries[i];
+        if (!e.valid) {
+            if (min_use > 0) {
+                lru_idx = i;
+                min_use = 0;
+            }
+            continue;
+        }
+
+        const bool id_match = (uid != 0)
+            ? (e.uid == uid)
+            : (e.uid == 0 && e.hash_lo == hash_lo && e.hash_hi == hash_hi);
+
+        if (id_match &&
+            e.n_nodes    == gf->n_nodes &&
+            e.chunk_mode == chunk_mode &&
+            e.param0     == param0 &&
+            e.param1     == param1) {
+            e.last_use = ++cache->clock;
+            return &e;
+        }
+
+        if (e.last_use < min_use) {
+            min_use = e.last_use;
+            lru_idx = i;
+        }
+    }
+
+    ggml_metal_fusion_cache_entry & slot = cache->entries[lru_idx];
+    slot.valid           = true;
+    slot.uid             = uid;
+    slot.hash_lo         = hash_lo;
+    slot.hash_hi         = hash_hi;
+    slot.last_use        = ++cache->clock;
+    slot.n_nodes         = gf->n_nodes;
+    slot.chunk_mode      = chunk_mode;
+    slot.param0          = param0;
+    slot.param1          = param1;
+    slot.cb_starts_ready = false;
+    slot.cb_starts.clear();
+    slot.chunks.clear();
+
+    return &slot;
+}
+
+int ggml_metal_fusion_cache_chunk_end(
+        ggml_metal_fusion_cache_entry * entry,
+        const ggml_cgraph             * gf,
+        int                             chunk_idx,
+        int                             i0,
+        int                             i_target) {
+    GGML_ASSERT(entry != nullptr);
+    GGML_ASSERT(chunk_idx >= 0);
+
+    if (chunk_idx < (int) entry->chunks.size()) {
+        GGML_ASSERT(entry->chunks[chunk_idx].i0 == i0);
+        return entry->chunks[chunk_idx].i1;
+    }
+
+    GGML_ASSERT(chunk_idx == (int) entry->chunks.size());
+
+    int i1 = i0;
+    while (i1 < i_target) {
+        i1 += ggml_metal_fusion_max(gf, i1);
+    }
+    i1 = std::min(i1, gf->n_nodes);
+
+    entry->chunks.emplace_back();
+    ggml_metal_fusion_cache_init_chunk(entry->chunks.back(), gf, i0, i1);
+
+    return i1;
+}
+
+void ggml_metal_fusion_cache_get_cb_starts(
+        ggml_metal_fusion_cache_entry * entry,
+        const ggml_cgraph             * gf,
+        int                             n_cb,
+        int                             n_main,
+        int                           * cb_start_out) {
+    GGML_ASSERT(entry != nullptr);
+    GGML_ASSERT(n_cb >= 0);
+
+    if (entry->cb_starts_ready) {
+        GGML_ASSERT((int) entry->cb_starts.size() == n_cb + 1);
+        for (int i = 0; i <= n_cb; ++i) {
+            cb_start_out[i] = entry->cb_starts[i];
+        }
+        return;
+    }
+
+    entry->cb_starts.resize((size_t) (n_cb + 1));
+
+    const int n_rest   = gf->n_nodes - std::min(n_main, gf->n_nodes);
+    const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
+
+    int i = 0;
+    for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+        const int target = std::min(n_main + cb_idx * n_per_cb, gf->n_nodes);
+        while (i < target) {
+            i += ggml_metal_fusion_max(gf, i);
+        }
+        entry->cb_starts[cb_idx] = std::min(i, gf->n_nodes);
+    }
+    entry->cb_starts[n_cb] = gf->n_nodes;
+
+    entry->chunks.resize((size_t) (n_cb + 1));
+    ggml_metal_fusion_cache_init_chunk(entry->chunks[0], gf, 0, entry->cb_starts[0]);
+    for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+        ggml_metal_fusion_cache_init_chunk(
+                entry->chunks[cb_idx + 1], gf, entry->cb_starts[cb_idx], entry->cb_starts[cb_idx + 1]);
+    }
+
+    entry->cb_starts_ready = true;
+
+    for (int cb_idx = 0; cb_idx <= n_cb; ++cb_idx) {
+        cb_start_out[cb_idx] = entry->cb_starts[cb_idx];
+    }
+}
+
+ggml_metal_fusion_cache_chunk * ggml_metal_fusion_cache_get_chunk(
+        ggml_metal_fusion_cache_entry * entry,
+        int                             chunk_idx) {
+    if (!entry || chunk_idx < 0 || chunk_idx >= (int) entry->chunks.size()) {
+        return nullptr;
+    }
+    return &entry->chunks[chunk_idx];
+}
+
+const int * ggml_metal_fusion_cache_chunk_idxs(
+        const ggml_metal_fusion_cache_chunk * chunk,
+        int                                 * n_idxs_out) {
+    GGML_ASSERT(chunk != nullptr && n_idxs_out != nullptr);
+    *n_idxs_out = (int) chunk->idxs.size();
+    return chunk->idxs.data();
+}
+
+const ggml_metal_fusion * ggml_metal_fusion_next_cached(
+        ggml_metal_fusion_cache_chunk * chunk,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+        int                             n_idxs,
+        int                             idx,
+        ggml_metal_fusion_mode          mode,
+        int                           * n_out) {
+    if (!chunk) {
+        return ggml_metal_fusion_next(gf, node_idxs, n_idxs, idx, mode, n_out);
+    }
+
+    GGML_ASSERT(idx >= 0 && idx < n_idxs && n_idxs == (int) chunk->nodes.size());
+
+    ggml_metal_fusion_cache_node & slot = chunk->nodes[idx];
+
+    if (slot.fusion_idx == -2) {
+        int n_struct = 1;
+        const ggml_metal_fusion * f_struct = ggml_metal_fusion_next(
+                gf, node_idxs, n_idxs, idx, GGML_METAL_FUSION_STRUCTURAL, &n_struct);
+
+        if (f_struct != nullptr) {
+            const ptrdiff_t fi = f_struct - ggml_metal_fusions.data();
+            GGML_ASSERT(fi >= 0 && fi < (ptrdiff_t) ggml_metal_fusions.size() && fi < INT16_MAX);
+            GGML_ASSERT(n_struct > 0 && n_struct <= GGML_METAL_FUSION_MAX);
+            slot.fusion_idx = (int16_t) fi;
+            slot.n_ops      = (uint8_t) n_struct;
+            slot.flags      = 0;
+        } else {
+            // ADD_CHAIN is the sole fusion whose STRUCTURAL check compares backend buffer equality
+            // (ba != bb); avoid trusting a negative cache entry across ADD+ADD sequences.
+            const bool add_add =
+                gf->nodes[node_idxs[idx]]->op == GGML_OP_ADD &&
+                idx + 1 < n_idxs &&
+                gf->nodes[node_idxs[idx + 1]]->op == GGML_OP_ADD;
+            slot.fusion_idx = -1;
+            slot.n_ops      = 1;
+            slot.flags      = add_add ? 1 : 0;
+        }
+    }
+
+    if (slot.fusion_idx < 0) {
+        if (slot.flags & 1) {
+            return ggml_metal_fusion_next(gf, node_idxs, n_idxs, idx, mode, n_out);
+        }
+        *n_out = 1;
+        return nullptr;
+    }
+
+    const ggml_metal_fusion * fusion = &ggml_metal_fusions[slot.fusion_idx];
+    const int n_ops = (int) slot.n_ops;
+    GGML_ASSERT(idx + n_ops <= n_idxs);
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        *n_out = n_ops;
+        return fusion;
+    }
+
+    // Positive STRUCTURAL hit in FULL mode: always execute address/memory-dependent checks
+    // (alignment, overlap, data != nullptr, same MTLBuffer, and ggml_metal_fusion_check_memory_ranges).
+    const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
+    for (int j = 0; j < n_ops; ++j) {
+        nodes[j] = gf->nodes[node_idxs[idx + j]];
+    }
+
+    const bool check_ok = (!fusion->check || fusion->check(fusion, nodes, gf, node_idxs, idx, GGML_METAL_FUSION_FULL)) &&
+                          ggml_metal_fusion_check_memory_ranges(fusion, nodes, n_ops);
+    if (check_ok) {
+        *n_out = n_ops;
+        return fusion;
+    }
+
+    // The longest STRUCTURAL match failed a FULL check (e.g. alignment or aliasing); fall back
+    // to full table scan so any shorter prefix or tie-breaking pattern that passes FULL is returned.
+    return ggml_metal_fusion_next(gf, node_idxs, n_idxs, idx, GGML_METAL_FUSION_FULL, n_out);
+}

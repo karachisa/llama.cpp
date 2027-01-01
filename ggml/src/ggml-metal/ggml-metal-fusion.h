@@ -111,6 +111,65 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
 // could be fused on a device with props, chaining patterns back-to-back. returns at least 1.
 int ggml_metal_fusion_max(const struct ggml_cgraph * gf, int idx);
 
+// ---- structural fusion and chunk boundary cache ---------------------------
+
+// address-independent LRU cache owned by a Metal backend context (single graph_compute at a time).
+// caches ONLY structural chunk boundaries, filtered non-empty node indices, and per-node
+// GGML_METAL_FUSION_STRUCTURAL matches; all address/memory/alignment FULL checks still execute
+// at encode time.
+struct ggml_metal_fusion_cache;
+struct ggml_metal_fusion_cache_entry;
+struct ggml_metal_fusion_cache_chunk;
+
+struct ggml_metal_fusion_cache * ggml_metal_fusion_cache_init(void);
+void ggml_metal_fusion_cache_free(struct ggml_metal_fusion_cache * cache);
+
+// acquire or create an LRU entry for gf under a chunking configuration:
+// - chunk_mode == 1: single-thread chunked path (param0 = n_nodes_chunk_first, param1 = n_nodes_chunk_next)
+// - chunk_mode == 2: cb_start path              (param0 = n_cb, param1 = 0)
+struct ggml_metal_fusion_cache_entry * ggml_metal_fusion_cache_acquire(
+        struct ggml_metal_fusion_cache * cache,
+        const struct ggml_cgraph       * gf,
+        int                              chunk_mode,
+        int                              param0,
+        int                              param1);
+
+// return cached chunk end i1 for [i0, i1) if populated, else compute via ggml_metal_fusion_max
+// and initialize the chunk entry
+int ggml_metal_fusion_cache_chunk_end(
+        struct ggml_metal_fusion_cache_entry * entry,
+        const struct ggml_cgraph             * gf,
+        int                                    chunk_idx,
+        int                                    i0,
+        int                                    i_target);
+
+// populate or return cached cb_start[0..n_cb] and pre-initialize chunks[0..n_cb]
+void ggml_metal_fusion_cache_get_cb_starts(
+        struct ggml_metal_fusion_cache_entry * entry,
+        const struct ggml_cgraph             * gf,
+        int                                    n_cb,
+        int                                    n_main,
+        int                                  * cb_start_out);
+
+struct ggml_metal_fusion_cache_chunk * ggml_metal_fusion_cache_get_chunk(
+        struct ggml_metal_fusion_cache_entry * entry,
+        int                                    chunk_idx);
+
+const int * ggml_metal_fusion_cache_chunk_idxs(
+        const struct ggml_metal_fusion_cache_chunk * chunk,
+        int                                        * n_idxs_out);
+
+// cached equivalent of ggml_metal_fusion_next using per-chunk STRUCTURAL cache;
+// always validates address/memory-dependent FULL checks at encode time for positive matches
+const ggml_metal_fusion * ggml_metal_fusion_next_cached(
+        struct ggml_metal_fusion_cache_chunk * chunk,
+        const struct ggml_cgraph             * gf,
+        const int                            * node_idxs,
+        int                                    n_idxs,
+        int                                    idx,
+        ggml_metal_fusion_mode                 mode,
+        int                                  * n_out);
+
 #ifdef __cplusplus
 }
 #endif
