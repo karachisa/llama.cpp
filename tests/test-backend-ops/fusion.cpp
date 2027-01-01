@@ -2573,46 +2573,11 @@ struct test_mul_mat_pair_q8_0 : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_PAIR_Q8_0";
-// Fused MoE gate_exps + up_exps + SWIGLU (Q4_K, Q5_K, IQ4_XS, ne21 <= 8)
-struct test_moe_gate_up_swiglu : public test_case {
-    enum variant {
-        UP_FIRST = 0,        // DFS order matching qwen4exp: {up, gate, GLU(gate, up)}
-        GATE_FIRST,          // DFS order: {gate, up, GLU(gate, up)}
-        STRIDED_IDS,         // ids is a strided view (nb1 = 256 * sizeof(int32_t))
-        MASKED_IDS,          // ids contains -1 entries (must write 0.0f)
-        NEG_SWAPPED_GLU,     // glu op_params[1] != 0 -> must reject fusion
-        NEG_MULTI_USE_GATE,  // extra consumer on gate matmul -> must reject fusion
-        NEG_MULTI_USE_UP,    // extra consumer on up matmul -> must reject fusion
-        NEG_LORA_ADD_GATE,   // LoRA ADD on gate matmul -> must reject fusion
-        NEG_LORA_ADD_UP,     // LoRA ADD on up matmul -> must reject fusion
-        NEG_ALIASED_DST,     // glu view_src aliases src1 -> must reject fusion
-        NEG_UNALIGNED_SRC1,  // +4B misaligned src1 pointer -> must fall back cleanly
-    };
-
-    const ggml_type type;
-    const int64_t   ne00;
-    const int64_t   ne01;
-    const int64_t   ne02;
-    const int64_t   ne20;
-    const int64_t   ne21;
-    const variant   mode;
-
-    std::vector<ggml_tensor *> verify;
-
-    test_moe_gate_up_swiglu(
-            ggml_type type, int64_t ne00, int64_t ne01, int64_t ne02,
-            int64_t ne20, int64_t ne21, variant mode = UP_FIRST)
-        : type(type), ne00(ne00), ne01(ne01), ne02(ne02), ne20(ne20), ne21(ne21), mode(mode) {}
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "MOE_GATE_UP_SWIGLU";
     }
 
     std::string vars() override {
         const int mode_i = (int) mode;
         return VARS_TO_STR8(ne00, ne01, ne11, ne02, ne03, r2, r3, mode_i);
-        return VARS_TO_STR7(type, ne00, ne01, ne02, ne20, ne21, mode_i);
     }
 
     double max_nmse_err() override { return 5e-4; }
@@ -2725,6 +2690,64 @@ struct test_moe_gate_up_swiglu : public test_case {
         verify.push_back(op0);
         verify.push_back(op1);
         return op1;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            init_tensor_uniform(t, -1.0f, 1.0f);
+        }
+    }
+};
+
+struct test_moe_gate_up_swiglu : public test_case {
+    enum variant {
+        UP_FIRST = 0,        // DFS order matching qwen4exp: {up, gate, GLU(gate, up)}
+        GATE_FIRST,          // DFS order: {gate, up, GLU(gate, up)}
+        STRIDED_IDS,         // ids is a strided view (nb1 = 256 * sizeof(int32_t))
+        MASKED_IDS,          // ids contains -1 entries (must write 0.0f)
+        NEG_SWAPPED_GLU,     // glu op_params[1] != 0 -> must reject fusion
+        NEG_MULTI_USE_GATE,  // extra consumer on gate matmul -> must reject fusion
+        NEG_MULTI_USE_UP,    // extra consumer on up matmul -> must reject fusion
+        NEG_LORA_ADD_GATE,   // LoRA ADD on gate matmul -> must reject fusion
+        NEG_LORA_ADD_UP,     // LoRA ADD on up matmul -> must reject fusion
+        NEG_ALIASED_DST,     // glu view_src aliases src1 -> must reject fusion
+        NEG_UNALIGNED_SRC1,  // +4B misaligned src1 pointer -> must fall back cleanly
+    };
+
+    const ggml_type type;
+    const int64_t   ne00;
+    const int64_t   ne01;
+    const int64_t   ne02;
+    const int64_t   ne20;
+    const int64_t   ne21;
+    const variant   mode;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_moe_gate_up_swiglu(
+            ggml_type type, int64_t ne00, int64_t ne01, int64_t ne02,
+            int64_t ne20, int64_t ne21, variant mode = UP_FIRST)
+        : type(type), ne00(ne00), ne01(ne01), ne02(ne02), ne20(ne20), ne21(ne21), mode(mode) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_GATE_UP_SWIGLU";
+    }
+
+    std::string vars() override {
+        const int mode_i = (int) mode;
+        return VARS_TO_STR7(type, ne00, ne01, ne02, ne20, ne21, mode_i);
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
 
         ggml_tensor * w_gate = ggml_new_tensor_3d(ctx, type, ne00, ne01, ne02);
         ggml_tensor * w_up   = ggml_new_tensor_3d(ctx, type, ne00, ne01, ne02);
@@ -2844,7 +2867,6 @@ struct test_moe_gate_up_swiglu : public test_case {
             if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
                 continue;
             }
-            init_tensor_uniform(t, -1.0f, 1.0f);
             if (t->type == GGML_TYPE_I32) {
                 const int64_t stride = t->ne[0];
                 const int64_t rows   = t->ne[1];
@@ -5180,6 +5202,222 @@ struct test_moe_down_sum : public test_case {
     }
 };
 
+struct test_moe_down_reduce : public test_case {
+    enum variant {
+        STD = 0,               // standard [1, 8, T] weights, grouped views
+        W_RESHAPE_2D,          // [8, T] weights reshaped to [1, 8, T] before down
+        W_RESHAPE_2D_MID,      // [8, T] weights reshaped to [1, 8, T] between down and mul
+        W_OFFSET_4B,           // [1, 8, T] weights view at +4B offset
+        INTERLEAVED_VIEWS,     // VIEWs interleaved with ADDs
+        SENTINEL_ID_M1,        // some expert ids == -1 (skipped slot -> 0 contribution)
+        EXACT_BOUNDS_16K,      // w_down flush against 16 KiB page boundary, forces last expert
+        NEG_MULTI_USE_DOWN,    // extra consumer on down -> must reject fusion
+        NEG_DOWN_OUTPUT,       // down marked OUTPUT -> must reject fusion
+        NEG_LORA_ADD_ON_DOWN,  // LoRA ADD between MUL_MAT_ID and MUL -> must reject MOE_DOWN_REDUCE
+        NEG_ALIAS_DST_INPLACE, // final ADD is add_inplace(acc, views[7]) -> must reject fusion
+        NEG_ALIAS_DST_MUL,     // final ADD is add_inplace(views[7], acc) -> must reject fusion
+        NEG_UNALIGNED_SRC1,    // +4B unaligned view on src1 -> STRUCTURAL ok, FULL rejects -> fallback
+        NEG_SRC_SCALE,         // scaled MUL_MAT_ID (src_scale != nullptr) -> must reject fusion
+        NEG_BAD_WEIGHT_SHAPE,  // [2, 4, T] broadcast weights -> must reject fusion
+    };
+
+    const ggml_type type;
+    const int       n_mats;
+    const int64_t   m;
+    const int64_t   k;
+    const int64_t   n;
+    const bool      bcast_src1;
+    const variant   var;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_moe_down_reduce(
+            ggml_type type, int n_mats, int64_t m, int64_t k, int64_t n,
+            bool bcast_src1 = false, variant var = STD)
+        : type(type), n_mats(n_mats), m(m), k(k), n(n), bcast_src1(bcast_src1), var(var) {}
+
+    std::string vars() override {
+        const int var_i = (int) var;
+        return VARS_TO_STR7(type, n_mats, m, k, n, bcast_src1, var_i);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_DOWN_REDUCE";
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    bool use_weight_context() override { return var == EXACT_BOUNDS_16K; }
+
+    bool use_weight_sentinels() override { return var != EXACT_BOUNDS_16K; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, nullptr);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        verify.clear();
+        constexpr int n_used = 8;
+
+        ggml_tensor * a = nullptr;
+        if (var == EXACT_BOUNDS_16K) {
+            ggml_context * ctx_a = ctx_weights ? ctx_weights : ctx;
+            constexpr size_t page_size   = 16384;
+            constexpr size_t align_bytes = 32;
+            const size_t src0_bytes = (size_t) n_mats * (size_t) m * ggml_row_size(type, k);
+            const size_t rem        = src0_bytes % page_size;
+            if (ctx_weights && rem != 0) {
+                const size_t pad_bytes = ((page_size - rem) / align_bytes) * align_bytes;
+                if (pad_bytes > 0) {
+                    ggml_tensor * pad_lead = ::ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, (int64_t) (pad_bytes / sizeof(float)));
+                    ggml_set_name(pad_lead, "pad_lead");
+                }
+            }
+            a = ::ggml_new_tensor_3d(ctx_a, type, k, m, n_mats);
+        } else {
+            a = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
+        }
+        ggml_set_name(a, "down_exps");
+
+        const int64_t src1_ne1 = bcast_src1 ? 1 : n_used;
+        ggml_tensor * act = nullptr;
+        if (var == NEG_UNALIGNED_SRC1) {
+            ggml_tensor * act_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k * src1_ne1 * n + 4);
+            ggml_set_name(act_base, "act_base");
+            act = ggml_view_3d(ctx, act_base, k, src1_ne1, n,
+                    (size_t) k * sizeof(float),
+                    (size_t) k * (size_t) src1_ne1 * sizeof(float),
+                    sizeof(float));
+            if (gf) {
+                ggml_build_forward_expand(gf, act);
+            }
+        } else {
+            act = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, src1_ne1, n);
+        }
+        ggml_set_name(act, "act");
+
+        ggml_tensor * ids_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids_raw, "ids");
+        ggml_tensor * ids = (n_mats != n_used)
+            ? ggml_view_2d(ctx, ids_raw, n_used, n, ids_raw->nb[1], 0)
+            : ids_raw;
+
+        ggml_tensor * w2d = nullptr;
+        ggml_tensor * w   = nullptr;
+        if (var == W_RESHAPE_2D || var == W_RESHAPE_2D_MID) {
+            w2d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_used, n);
+            ggml_set_name(w2d, "weights_2d");
+            if (var == W_RESHAPE_2D) {
+                w = ggml_reshape_3d(ctx, w2d, 1, n_used, n);
+                ggml_set_name(w, "weights");
+                if (gf) {
+                    ggml_build_forward_expand(gf, w);
+                }
+            }
+        } else if (var == W_OFFSET_4B) {
+            ggml_tensor * w_all = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_used * n + 1);
+            ggml_set_name(w_all, "weights_storage");
+            w = ggml_view_3d(ctx, w_all, 1, n_used, n, sizeof(float), n_used * sizeof(float), sizeof(float));
+            ggml_set_name(w, "weights");
+        } else if (var == NEG_BAD_WEIGHT_SHAPE) {
+            w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, n_used / 2, n);
+            ggml_set_name(w, "weights");
+        } else {
+            w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+            ggml_set_name(w, "weights");
+        }
+
+        ggml_tensor * down = (var == NEG_SRC_SCALE)
+            ? moe_mul_mat(ctx, a, act, ids, 1)
+            : ggml_mul_mat_id(ctx, a, act, ids);
+        ggml_set_name(down, "down");
+        if (gf) {
+            ggml_build_forward_expand(gf, down);
+        }
+
+        if (var == W_RESHAPE_2D_MID) {
+            w = ggml_reshape_3d(ctx, w2d, 1, n_used, n);
+            ggml_set_name(w, "weights");
+            if (gf) {
+                ggml_build_forward_expand(gf, w);
+            }
+        }
+
+        if (var == NEG_DOWN_OUTPUT) {
+            ggml_set_output(down);
+            verify.push_back(down);
+        }
+
+        ggml_tensor * down_use = down;
+        if (var == NEG_LORA_ADD_ON_DOWN) {
+            ggml_tensor * lora = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, m, n_used, n);
+            ggml_set_name(lora, "lora_down");
+            down_use = ggml_add(ctx, down, lora);
+            ggml_set_name(down_use, "down_lora");
+        }
+
+        ggml_tensor * experts = ggml_mul(ctx, down_use, w);
+        ggml_set_name(experts, "weighted_experts");
+        if (gf) {
+            ggml_build_forward_expand(gf, experts);
+        }
+
+        std::vector<ggml_tensor *> views(n_used);
+        for (int e = 0; e < n_used; ++e) {
+            views[e] = ggml_view_2d(ctx, experts, m, n, experts->nb[2], (size_t) e * experts->nb[1]);
+            if (var != INTERLEAVED_VIEWS && gf) {
+                ggml_build_forward_expand(gf, views[e]);
+            }
+        }
+
+        ggml_tensor * out = views[0];
+        for (int e = 1; e < n_used; ++e) {
+            if (e == n_used - 1 && var == NEG_ALIAS_DST_INPLACE) {
+                out = ggml_add_inplace(ctx, out, views[e]);
+            } else if (e == n_used - 1 && var == NEG_ALIAS_DST_MUL) {
+                out = ggml_add_inplace(ctx, views[e], out);
+            } else {
+                out = ggml_add(ctx, out, views[e]);
+            }
+            if (var != INTERLEAVED_VIEWS && gf) {
+                ggml_build_forward_expand(gf, out);
+            }
+        }
+        ggml_set_name(out, "moe_down_reduce");
+
+        if (var == NEG_MULTI_USE_DOWN) {
+            ggml_tensor * down_extra = ggml_scale(ctx, down, 0.5f);
+            ggml_set_name(down_extra, "down_extra");
+            ggml_set_output(down_extra);
+            if (gf) {
+                ggml_build_forward_expand(gf, down_extra);
+            }
+            verify.push_back(down_extra);
+        }
+
+        ggml_set_output(out);
+        verify.push_back(out);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, var == SENTINEL_ID_M1);
+        if (var == EXACT_BOUNDS_16K) {
+            if (ggml_tensor * ids_t = ggml_get_tensor(ctx, "ids")) {
+                const int32_t last_exp = n_mats - 1;
+                ggml_backend_tensor_set(ids_t, &last_exp, 0, sizeof(last_exp));
+            }
+        }
+    }
+};
+
 enum mul_mat_add_mode {
     MUL_MAT_ADD_MM_RES,     // mm + res
     MUL_MAT_ADD_RES_MM,     // res + mm
@@ -7410,6 +7648,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_pair_q8_0( 512, 256, t, V::NEG_CONCURRENT_RAW));
         }
     }
+
     // MOE_GATE_UP_SWIGLU: fused Q4_K/Q5_K/IQ4_XS MUL_MAT_ID(up/gate) + GLU(SWIGLU)
     for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS }) {
         for (int64_t nt : { 1, 3, 4, 5, 8 }) {
@@ -7436,6 +7675,53 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_gate_up_swiglu(GGML_TYPE_Q4_K, 2048, 512, 16, 8, 8, test_moe_gate_up_swiglu::UP_FIRST));
     test_cases.emplace_back(new test_moe_gate_up_swiglu(GGML_TYPE_IQ4_XS, 2048, 512, 16, 8, 4, test_moe_gate_up_swiglu::UP_FIRST));
     test_cases.emplace_back(new test_moe_gate_up_swiglu(GGML_TYPE_Q6_K, 512, 64, 16, 8, 4, test_moe_gate_up_swiglu::UP_FIRST));
+
+    // MOE_DOWN_REDUCE: fused Q6_K / Q5_K_rg2 MUL_MAT_ID(down) + MUL(weights) + 8x VIEW + 7x ADD
+    using MD = test_moe_down_reduce;
+    for (ggml_type qt : { GGML_TYPE_Q6_K, GGML_TYPE_Q5_K }) {
+        // Core T sweep (1, 2, 3, 4, 5, 7, 8) at Qwen4 production shape 512->2048
+        for (int64_t t : { 1, 2, 3, 4, 5, 7, 8 }) {
+            test_cases.emplace_back(new test_moe_down_reduce(qt, 32, 2048, 512, t, false, MD::STD));
+        }
+        // General K = 256 (nb=1), 768 (nb=3), 1024 (nb=4)
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  256,  4, false, MD::STD));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  768,  3, false, MD::STD));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2048, 1024, 4, false, MD::STD));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2048, 1024, 8, false, MD::STD));
+        // Odd ne01 = 2047, 2049 flush against 16 KiB page boundary (zero-OOB check under MTL_SHADER_VALIDATION)
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2047, 512, 1, false, MD::EXACT_BOUNDS_16K));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2047, 512, 4, false, MD::EXACT_BOUNDS_16K));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2047, 512, 8, false, MD::EXACT_BOUNDS_16K));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2049, 512, 4, false, MD::EXACT_BOUNDS_16K));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2049, 512, 8, false, MD::EXACT_BOUNDS_16K));
+        // Tiny odd ne01 = 1, 3
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 1, 512, 4, false, MD::EXACT_BOUNDS_16K));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 3, 512, 8, false, MD::EXACT_BOUNDS_16K));
+        // Broadcast src1 (ne11 == 1)
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2048, 512, 1, true, MD::STD));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2048, 512, 4, true, MD::STD));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2048, 512, 8, true, MD::STD));
+        // Weight layouts: [8, T] reshaped to [1, 8, T] (before down & mid-graph) and +4B offset view
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2048, 512, 4, false, MD::W_RESHAPE_2D));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2048, 512, 4, false, MD::W_RESHAPE_2D_MID));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 2048, 512, 3, false, MD::W_OFFSET_4B));
+        // Interleaved VIEWs+ADDs, contiguous ids (n_mats == 8), and sentinel id == -1
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::INTERLEAVED_VIEWS));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 8,  512,  512, 4, false, MD::STD));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::SENTINEL_ID_M1));
+        // Negative cases (must reject MOE_DOWN_REDUCE cleanly and match CPU)
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::NEG_MULTI_USE_DOWN));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::NEG_DOWN_OUTPUT));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::NEG_LORA_ADD_ON_DOWN));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::NEG_ALIAS_DST_INPLACE));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::NEG_ALIAS_DST_MUL));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::NEG_UNALIGNED_SRC1));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::NEG_SRC_SCALE));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::NEG_BAD_WEIGHT_SHAPE));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 9, false, MD::STD)); // T=9 > 8
+    }
+    // Unsupported quant type Q4_K (must fall back to unfused MUL_MAT_ID + MOE_REDUCE)
+    test_cases.emplace_back(new test_moe_down_reduce(GGML_TYPE_Q4_K, 16, 512, 512, 4, false, MD::STD));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

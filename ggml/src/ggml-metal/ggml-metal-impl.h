@@ -774,6 +774,20 @@ typedef struct {
     int32_t  ne1;
 } ggml_metal_kargs_mul_mv_id_gu;
 
+typedef struct {
+    uint64_t nbi1;
+    int32_t  ne00;
+    int32_t  ne01;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nbw2;
+    uint64_t nb_d1;
+    int32_t  ne0;
+    int32_t  _pad;
+} ggml_metal_kargs_mul_mv_id_moe_dn;
+
 // NORM
 // RMS_NORM
 typedef struct {
