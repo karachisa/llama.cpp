@@ -2704,7 +2704,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     const int64_t   ne20  = op->src[2]->ne[0];
     const int64_t   ne21  = op->src[2]->ne[1];
     const bool use_grp    = props_dev->has_simdgroup_reduction && ne21 >= 2 && ne20*ne21 <= 512;
-    const bool use_nsg4   = ne01 >= 512 && ne01 % 32 == 0 && ne21 >= 2 && ne20*ne21 >= 16;
+    const bool use_nsg4     = ne01 >= 512 && ne01 % 32 == 0 && ne21 >= 2 && ne20*ne21 >= 16;
+    const bool use_nsg4_q46 = use_nsg4 && ne21 > 8;
 
     const char * suffix = "";
     uint8_t suffix_id = 0;
@@ -2790,7 +2791,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q4_K:
             {
-                nsg = use_nsg4 ? 4 : N_SG_Q4_K;
+                nsg = use_nsg4_q46 ? 4 : N_SG_Q4_K;
                 nr0 = N_R0_Q4_K;
                 if (ne00 <= N_R0_ID_SHORT_MAX) {
                     suffix = "_r4";
@@ -2811,7 +2812,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q6_K:
             {
-                nsg = use_nsg4 ? 4 : N_SG_Q6_K;
+                nsg = use_nsg4_q46 ? 4 : N_SG_Q6_K;
                 nr0 = N_R0_Q6_K;
                 if (ne00 <= N_R0_ID_SHORT_MAX) {
                     suffix = "_r4";
