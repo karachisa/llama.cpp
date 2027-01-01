@@ -33,6 +33,7 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices) {
 
 enum ggml_metal_pipeline_hot_kind : uint8_t {
     GGML_METAL_HOT_MUL_MV = 1,
+    GGML_METAL_HOT_MUL_MV_F32_DOT1,
     GGML_METAL_HOT_MUL_MV_EXT,
     GGML_METAL_HOT_MUL_MV_MMA,
     GGML_METAL_HOT_MUL_MV_MMA_2D,
@@ -2721,6 +2722,61 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_f32_route
     res.nr1  = nr1;
     res.nsg  = nsg;
     res.smem = GGML_PAD((size_t) nr1 * (size_t) nsg * sizeof(float), 16);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_f32_dot1(
+        ggml_metal_library_t lib, const ggml_tensor * op) {
+    const int  ne12         = (int) op->src[1]->ne[2];
+    const int  ne13         = (int) op->src[1]->ne[3];
+    const int  r2           = ne12 / (int) op->src[0]->ne[2];
+    const int  r3           = ne13 / (int) op->src[0]->ne[3];
+    const bool single_batch = (ne12 == 1 && ne13 == 1);
+
+    GGML_ASSERT(ne12 <= INT16_MAX && r2 <= INT16_MAX && r3 <= INT16_MAX);
+
+    const ggml_metal_pipeline_hot_key hot_key = {
+        (uint64_t) GGML_METAL_HOT_MUL_MV_F32_DOT1 |
+        ((uint64_t) (single_batch ? 1 : 0) << 8),
+        (uint64_t) (uint16_t) (int16_t) ne12 |
+        ((uint64_t) (uint16_t) (int16_t) r2 << 16) |
+        ((uint64_t) (uint16_t) (int16_t) r3 << 32),
+        0,
+    };
+
+    ggml_metal_pipeline_with_params res;
+    if (ggml_metal_library_hot_get(lib, hot_key, &res)) {
+        return res;
+    }
+
+    const char * base = "kernel_mul_mv_f32_f32_dot1_nsg4";
+    char name[256];
+    snprintf(name, sizeof(name), "%s_ne12=%d_r2=%d_r3=%d_sb=%d",
+            base, ne12, r2, r3, single_batch ? 1 : 0);
+
+    res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) ne12, FC_MUL_MV + 2);
+        ggml_metal_cv_set_int16(cv, (int16_t) r2,   FC_MUL_MV + 3);
+        ggml_metal_cv_set_int16(cv, (int16_t) r3,   FC_MUL_MV + 4);
+        ggml_metal_cv_set_bool (cv, single_batch,   FC_MUL_MV + 7);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = 1;
+    res.nr1  = 1;
+    res.nsg  = 4;
+    res.smem = GGML_PAD((size_t) res.nsg * sizeof(float), 16);
+
+    if (res.pipeline) {
+        ggml_metal_library_hot_put(lib, hot_key, res);
+    }
 
     return res;
 }

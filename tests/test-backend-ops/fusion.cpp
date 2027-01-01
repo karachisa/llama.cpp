@@ -6430,9 +6430,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
             test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_F32, 256, n, 2048, mode));
             test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_F32, 255, n, 1024, mode));
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_F32,   1, n, 2048, mode));
         }
     }
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_F32, 256, 4, 2048, MUL_MAT_ADD_MM_RES, GGML_TYPE_F32, GGML_TYPE_F32, sizeof(float)));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_F32,   1, 3, 2048, MUL_MAT_ADD_MM_RES, GGML_TYPE_F32, GGML_TYPE_F32, sizeof(float)));
     // fusable ops after a mat-vec: every kind, with full and broadcast operands
     for (int64_t n : {1, 3, 5}) {
         for (bool broadcast : {false, true}) {

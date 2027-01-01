@@ -2396,6 +2396,74 @@ typedef decltype(kernel_mul_mv_f32_f32_ks_2048_r1<8, 4>) mul_mv_f32_ks_2048_r1_t
 template [[host_name("kernel_mul_mv_f32_f32_ks_2048_r1_nsg8_t4")]] kernel mul_mv_f32_ks_2048_r1_t kernel_mul_mv_f32_f32_ks_2048_r1<8, 4>;
 template [[host_name("kernel_mul_mv_f32_f32_ks_2048_r1_nsg4_t5")]] kernel mul_mv_f32_ks_2048_r1_t kernel_mul_mv_f32_f32_ks_2048_r1<4, 5>;
 
+// Lightweight 1-TG-per-(token, batch) F32 scalar-row dot kernel (ne01 == 1, ne00 % 4 == 0).
+// Host guarantees 16-byte float4 alignment on src0/src1 data pointers and active strides,
+// contiguous F32 dst, and grid = (1, ne11, ne12 * ne13) with threads = (32, NSG_C, 1).
+template<short NSG_C>
+kernel void kernel_mul_mv_f32_f32_dot1(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const uint r1 = tgpig.y;
+
+    uint64_t offset0 = 0ull;
+    uint64_t offset1 = (uint64_t) r1 * args.nb11;
+    if (!FC_mul_mv_single_batch) {
+        const uint im  = tgpig.z;
+        const uint i12 = im % (uint) FC_mul_mv_ne12;
+        const uint i13 = im / (uint) FC_mul_mv_ne12;
+        offset0  = (uint64_t) (i12 / (uint) FC_mul_mv_r2) * args.nb02
+                 + (uint64_t) (i13 / (uint) FC_mul_mv_r3) * args.nb03;
+        offset1 += (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
+    }
+
+    device const float4 * w4 = (device const float4 *) (src0 + offset0);
+    device const float4 * x4 = (device const float4 *) (src1 + offset1);
+
+    const uint n4 = (uint) args.ne00 >> 2;
+    constexpr uint NTG = (uint) NSG_C * 32u;
+    const uint tid = (uint) sgitg * 32u + (uint) tiisg;
+
+    float acc = 0.0f;
+    uint i = tid;
+    for (; i + 3u * NTG < n4; i += 4u * NTG) {
+        acc += dot(w4[i],            x4[i]);
+        acc += dot(w4[i + NTG],      x4[i + NTG]);
+        acc += dot(w4[i + 2u * NTG], x4[i + 2u * NTG]);
+        acc += dot(w4[i + 3u * NTG], x4[i + 3u * NTG]);
+    }
+    for (; i < n4; i += NTG) {
+        acc += dot(w4[i], x4[i]);
+    }
+
+    acc = simd_sum(acc);
+
+    threadgroup float * sh = (threadgroup float *) shmem;
+    if (tiisg == 0) {
+        sh[sgitg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        float v = (tiisg < (ushort) NSG_C) ? sh[tiisg] : 0.0f;
+        v = simd_sum(v);
+        if (tiisg == 0) {
+            device float * out = FC_mul_mv_single_batch
+                ? (device float *) dst
+                : (device float *) dst + (uint64_t) tgpig.z * args.ne0 * args.ne1;
+            out[(uint64_t) r1 * args.ne0] = v;
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mv_f32_f32_dot1<4>) mul_mv_f32_dot1_t;
+template [[host_name("kernel_mul_mv_f32_f32_dot1_nsg4")]] kernel mul_mv_f32_dot1_t kernel_mul_mv_f32_f32_dot1<4>;
+
 template<short NR0, typename T1, typename args_t>
 void kernel_mul_mv_f8_e4m3_impl(
         args_t args,
