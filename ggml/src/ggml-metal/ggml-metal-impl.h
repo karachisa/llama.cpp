@@ -1624,6 +1624,28 @@ typedef struct {
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {
+    int32_t  n_embd;
+    int32_t  n_embd_4;
+    int32_t  n_tokens;
+    int32_t  w_ne1;
+    int32_t  w_ne2;
+    float    eps;
+    float    post_scale;
+    int32_t  _pad;
+    uint64_t nb_x1;
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_p0;
+    uint64_t nb_p1;
+    uint64_t nb_w1;
+    uint64_t nb_w2;
+    uint64_t nb_hc1;
+    uint64_t nb_hc2;
+    uint64_t nb_xn1;
+    uint64_t nb_xn2;
+} ggml_metal_kargs_dsv4_hc_post_rms_norm_mul;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;

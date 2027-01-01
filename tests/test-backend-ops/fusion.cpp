@@ -1974,6 +1974,237 @@ struct test_hc_mix_chain : public test_case {
     }
 };
 
+// UNARY(sigmoid) + SCALE(bias=0) + DSV4_HC_POST(nocomb) + RMS_NORM + MUL dual-output fusion
+struct test_dsv4_hc_post_rms_norm_mul : public test_case {
+    enum variant {
+        STD = 0,                 // standard 5-op chain
+        EXT_HC_ADD,              // external ADD consumer on hc alongside RMS_NORM -> verifies both hc and mul
+        NEXTN_RESHAPE,           // intervening RESHAPE(OUTPUT) on hc between HC_POST and RMS_NORM (Qwen4 il=39)
+        TWO_STEP_CHAIN,          // back-to-back fused steps exercising mem_ranges barriers on both hc and mul
+        NEG_HC_EQ_MUL_INPLACE,   // rms_norm_inplace(hc) + mul_inplace(rms, w) -> hc == mul alias
+        NEG_MUL_ALIAS_HC,        // mul_inplace(hc, rms) -> hc == mul == w_norm alias
+        NEG_MUL_PARTIAL_RES,     // mul_inplace(w_alias, rms) where w_alias partially overlaps residual
+        NEG_RMS_MULTI_USE,       // use_count(rms) > 1
+        NEG_NONCONTIG_STRIDE,    // non-16B-aligned row stride on residual
+        NEG_MISALIGNED_RES_PTR,  // 4B-aligned (non-16B) data pointer on residual
+        NEG_MISALIGNED_X_PTR,    // 4B-aligned (non-16B) data pointer on x
+        NEG_SCALE_BIAS,          // SCALE with non-zero bias
+        NEG_COMB,                // DSV4_HC_POST with non-null comb
+    };
+
+    const int64_t n_embd;
+    const int64_t n_hc;
+    const int64_t n_tokens;
+    const int     w_dims;     // 1: [n_embd], 2: [n_embd, hc], 3: [n_embd, hc, T]
+    const bool    merged_post;
+    const bool    swap_mul;
+    const variant mode;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_dsv4_hc_post_rms_norm_mul(
+            int64_t n_embd, int64_t n_tokens, int w_dims = 2,
+            variant mode = STD, bool merged_post = false, bool swap_mul = false,
+            int64_t n_hc = 4)
+        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), w_dims(w_dims),
+          merged_post(merged_post), swap_mul(swap_mul), mode(mode) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_POST_RMS_NORM_MUL";
+    }
+
+    std::string vars() override {
+        const int mode_i = (int) mode;
+        return VARS_TO_STR7(n_embd, n_hc, n_tokens, w_dims, merged_post, swap_mul, mode_i);
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr float eps        = 1e-6f;
+        constexpr float post_scale = 2.0f;
+        verify.clear();
+
+        ggml_tensor * x = nullptr;
+        if (mode == NEG_MISALIGNED_X_PTR) {
+            ggml_tensor * x_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd * n_tokens + 4);
+            ggml_set_name(x_base, "x_base");
+            x = ggml_view_2d(ctx, x_base, n_embd, n_tokens, (size_t) n_embd * sizeof(float), sizeof(float));
+            if (gf) {
+                ggml_build_forward_expand(gf, x);
+            }
+        } else {
+            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        }
+        ggml_set_name(x, "x");
+
+        ggml_tensor * residual = nullptr;
+        ggml_tensor * w_alias  = nullptr;
+        if (mode == NEG_MUL_PARTIAL_RES) {
+            ggml_tensor * buf = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens + 1);
+            ggml_set_name(buf, "res_w_buf");
+            residual = ggml_view_3d(ctx, buf, n_embd, n_hc, n_tokens, buf->nb[1], buf->nb[2], 0);
+            w_alias  = ggml_view_3d(ctx, buf, n_embd, n_hc, n_tokens, buf->nb[1], buf->nb[2], buf->nb[2]);
+            if (gf) {
+                ggml_build_forward_expand(gf, residual);
+                ggml_build_forward_expand(gf, w_alias);
+            }
+        } else if (mode == NEG_NONCONTIG_STRIDE) {
+            ggml_tensor * r_pad = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd + 1, n_hc, n_tokens);
+            ggml_set_name(r_pad, "res_pad");
+            residual = ggml_view_3d(ctx, r_pad, n_embd, n_hc, n_tokens, r_pad->nb[1], r_pad->nb[2], 0);
+            if (gf) {
+                ggml_build_forward_expand(gf, residual);
+            }
+        } else if (mode == NEG_MISALIGNED_RES_PTR) {
+            ggml_tensor * r_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd * n_hc * n_tokens + 4);
+            ggml_set_name(r_base, "res_base");
+            const size_t nb1 = (size_t) n_embd * sizeof(float);
+            const size_t nb2 = nb1 * (size_t) n_hc;
+            residual = ggml_view_3d(ctx, r_base, n_embd, n_hc, n_tokens, nb1, nb2, sizeof(float));
+            if (gf) {
+                ggml_build_forward_expand(gf, residual);
+            }
+        } else {
+            residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+        }
+        ggml_set_name(residual, "residual");
+
+        ggml_tensor * raw_post = nullptr;
+        if (merged_post) {
+            ggml_tensor * down_inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256 + n_hc, n_tokens);
+            ggml_set_name(down_inject, "down_inject");
+            raw_post = ggml_view_2d(ctx, down_inject, n_hc, n_tokens, down_inject->nb[1], 256 * sizeof(float));
+            if (gf) {
+                ggml_build_forward_expand(gf, raw_post);
+            }
+        } else {
+            raw_post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_hc, n_tokens);
+        }
+        ggml_set_name(raw_post, "raw_post");
+
+        ggml_tensor * w_norm = nullptr;
+        if (mode == NEG_MUL_PARTIAL_RES) {
+            w_norm = w_alias;
+        } else if (w_dims == 1) {
+            w_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        } else if (w_dims == 3) {
+            w_norm = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+        } else {
+            w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_hc);
+        }
+        ggml_set_name(w_norm, "w_norm");
+
+        ggml_tensor * u  = ggml_sigmoid(ctx, raw_post);
+        ggml_tensor * sc = (mode == NEG_SCALE_BIAS)
+            ? ggml_scale_bias(ctx, u, post_scale, 0.25f)
+            : ggml_scale(ctx, u, post_scale);
+
+        ggml_tensor * comb = nullptr;
+        if (mode == NEG_COMB) {
+            comb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_hc, n_hc, n_tokens);
+            ggml_set_name(comb, "comb");
+        }
+
+        ggml_tensor * hc = ggml_dsv4_hc_post(ctx, x, residual, sc, comb);
+        ggml_set_name(hc, "hc");
+
+        ggml_tensor * t_nextn = nullptr;
+        if (mode == NEXTN_RESHAPE) {
+            t_nextn = ggml_reshape_2d(ctx, hc, n_embd * n_hc, n_tokens);
+            ggml_set_name(t_nextn, "t_h_nextn");
+            ggml_set_output(t_nextn);
+            if (gf) {
+                ggml_build_forward_expand(gf, t_nextn);
+            }
+        }
+
+        ggml_tensor * rms = (mode == NEG_HC_EQ_MUL_INPLACE)
+            ? ggml_rms_norm_inplace(ctx, hc, eps)
+            : ggml_rms_norm(ctx, hc, eps);
+        ggml_set_name(rms, "rms");
+
+        ggml_tensor * mul = nullptr;
+        if (mode == NEG_HC_EQ_MUL_INPLACE) {
+            mul = ggml_mul_inplace(ctx, rms, w_norm);
+        } else if (mode == NEG_MUL_ALIAS_HC) {
+            mul = ggml_mul_inplace(ctx, hc, rms);
+        } else if (mode == NEG_MUL_PARTIAL_RES) {
+            mul = ggml_mul_inplace(ctx, w_norm, rms);
+        } else {
+            mul = swap_mul ? ggml_mul(ctx, w_norm, rms) : ggml_mul(ctx, rms, w_norm);
+        }
+        ggml_set_name(mul, "mul");
+
+        ggml_tensor * out = mul;
+        if (mode == EXT_HC_ADD) {
+            ggml_tensor * ext_bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+            ggml_set_name(ext_bias, "ext_bias");
+            ggml_tensor * ext_hc = ggml_add(ctx, hc, ext_bias);
+            ggml_set_name(ext_hc, "ext_hc");
+            verify.push_back(hc);
+            verify.push_back(mul);
+            verify.push_back(ext_hc);
+            out = ggml_add(ctx, mul, ext_hc);
+        } else if (mode == NEXTN_RESHAPE) {
+            verify.push_back(hc);
+            verify.push_back(t_nextn);
+            verify.push_back(mul);
+            out = mul;
+        } else if (mode == TWO_STEP_CHAIN) {
+            ggml_tensor * x2      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_tensor * post2   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_hc, n_tokens);
+            ggml_tensor * w_norm2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_hc);
+            ggml_set_name(x2, "x2");
+            ggml_set_name(post2, "post2");
+            ggml_set_name(w_norm2, "w_norm2");
+
+            ggml_tensor * sc2  = ggml_scale(ctx, ggml_sigmoid(ctx, post2), post_scale);
+            ggml_tensor * hc2  = ggml_dsv4_hc_post(ctx, x2, hc, sc2, nullptr);
+            ggml_tensor * rms2 = ggml_rms_norm(ctx, hc2, eps);
+            ggml_tensor * mul2 = ggml_mul(ctx, rms2, w_norm2);
+            ggml_set_name(hc2, "hc2");
+            ggml_set_name(mul2, "mul2");
+            ggml_set_output(mul2);
+
+            verify.push_back(hc);
+            verify.push_back(mul);
+            verify.push_back(hc2);
+            verify.push_back(mul2);
+            out = ggml_add(ctx, ggml_add(ctx, mul, mul2), hc2);
+        } else if (mode == NEG_RMS_MULTI_USE) {
+            ggml_tensor * rms_use = ggml_scale(ctx, rms, 0.5f);
+            ggml_set_name(rms_use, "rms_use");
+            verify.push_back(hc);
+            verify.push_back(mul);
+            verify.push_back(rms_use);
+            out = ggml_add(ctx, mul, rms_use);
+        } else if (mode == NEG_HC_EQ_MUL_INPLACE || mode == NEG_MUL_ALIAS_HC) {
+            // hc was overwritten in place by the unfused op chain; verify the final output.
+            verify.push_back(mul);
+            out = mul;
+        } else {
+            verify.push_back(hc);
+            verify.push_back(mul);
+            out = mul;
+        }
+
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            init_tensor_uniform(t, -1.5f, 1.5f);
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -5248,6 +5479,46 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // Combined A1 + A2 build_hc_mix chain
     for (int64_t n_tokens : { 1, 4, 8, 9 }) {
         test_cases.emplace_back(new test_hc_mix_chain(2048, n_tokens));
+    }
+
+    // HC_POST + HC_NORM 5-op dual-output fusion
+    {
+        using V = test_dsv4_hc_post_rms_norm_mul::variant;
+        // Standard [2048, 4, T] for T = 1, 2, 3, 4, 5, 8, 9 with both 1D [2048] and 2D [2048, 4] w_norm
+        for (int64_t n_tokens : { 1, 2, 3, 4, 5, 8, 9 }) {
+            test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, n_tokens, 2, V::STD));
+            test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, n_tokens, 1, V::STD));
+            test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, n_tokens, 2, V::EXT_HC_ADD));
+        }
+        // Strided raw_post (merged down_inject view), 3D w_norm, swapped MUL operand order, intervening RESHAPE, two-step chain
+        for (int64_t n_tokens : { 1, 3, 4 }) {
+            test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, n_tokens, 2, V::EXT_HC_ADD, true, false));
+            test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, n_tokens, 2, V::NEXTN_RESHAPE));
+            test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, n_tokens, 2, V::TWO_STEP_CHAIN));
+        }
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 3, V::EXT_HC_ADD));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 3, V::EXT_HC_ADD, false, true));
+        // Smaller and boundary register-resident widths (n_embd_4 <= 1024)
+        for (int64_t n_embd : { 96, 384, 4096 }) {
+            test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(n_embd, 3, 2, V::EXT_HC_ADD));
+        }
+        // Large n_embd > 4096 exercising loop fallback (n_embd_4 > ntg.x)
+        for (int64_t n_tokens : { 1, 3, 4 }) {
+            test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(6144, n_tokens, 2, V::EXT_HC_ADD));
+            test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(6144, n_tokens, 1, V::STD));
+        }
+        // Negative / fallback cases
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 2, V::NEG_HC_EQ_MUL_INPLACE));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 2, V::NEG_MUL_ALIAS_HC));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 2, V::NEG_MUL_PARTIAL_RES));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 2, V::NEG_RMS_MULTI_USE));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 2, V::STD, false, false, 2)); // hc != 4
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 2, V::NEG_NONCONTIG_STRIDE));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 2, V::NEG_MISALIGNED_RES_PTR));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 2, V::NEG_MISALIGNED_X_PTR));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 2, V::NEG_SCALE_BIAS));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(30,   3, 2, V::STD)); // n_embd % 4 != 0
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 2, V::NEG_COMB));
     }
 
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -1286,6 +1287,206 @@ static bool ggml_metal_fusion_check_dsv4_hc_post_sigmoid(
     return true;
 }
 
+static bool ggml_metal_fusion_hc_post_norm_disabled() {
+    static const bool disabled =
+        std::getenv("GGML_METAL_FUSION_HC_POST_NORM_DISABLE") != nullptr &&
+        std::atoi(std::getenv("GGML_METAL_FUSION_HC_POST_NORM_DISABLE")) != 0;
+    return disabled;
+}
+
+// UNARY(sigmoid) + SCALE(bias=0) + DSV4_HC_POST(nocomb) + RMS_NORM + MUL
+// Dual-output fusion (outs = {2}): writes both hc (residual') and mul (xn).
+static bool ggml_metal_fusion_check_dsv4_hc_post_rms_norm_mul(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_fusion_hc_post_norm_disabled()) {
+        return false;
+    }
+
+    const ggml_tensor * u   = nodes[0];
+    const ggml_tensor * sc  = nodes[1];
+    const ggml_tensor * hc  = nodes[2];
+    const ggml_tensor * rms = nodes[3];
+    const ggml_tensor * mul = nodes[4];
+
+    if (u->op != GGML_OP_UNARY || ggml_get_unary_op(u) != GGML_UNARY_OP_SIGMOID ||
+        u->src[0] == nullptr || u->src[1] != nullptr) {
+        return false;
+    }
+    if (sc->op != GGML_OP_SCALE || sc->src[0] != u || sc->src[1] != nullptr ||
+        ggml_get_op_params_f32(sc, 1) != 0.0f) {
+        return false;
+    }
+    if (hc->op != GGML_OP_DSV4_HC_POST || hc->src[0] == nullptr || hc->src[1] == nullptr ||
+        hc->src[2] != sc || hc->src[3] != nullptr) {
+        return false;
+    }
+    if (rms->op != GGML_OP_RMS_NORM || rms->src[0] != hc || rms->src[1] != nullptr) {
+        return false;
+    }
+    if (mul->op != GGML_OP_MUL || (mul->src[0] == rms) == (mul->src[1] == rms)) {
+        return false;
+    }
+
+    const ggml_tensor * raw_post = u->src[0];
+    const ggml_tensor * x        = hc->src[0];
+    const ggml_tensor * residual = hc->src[1];
+    const ggml_tensor * w_norm   = (mul->src[0] == rms) ? mul->src[1] : mul->src[0];
+    if (!w_norm) {
+        return false;
+    }
+
+    // Elided intermediates must not be in-place views (e.g. rms_norm_inplace on hc would
+    // otherwise overwrite hc in the unfused graph) and must have exact single use.
+    if (u->view_src != nullptr || sc->view_src != nullptr || rms->view_src != nullptr) {
+        return false;
+    }
+
+    const int raw_idxs[5] = {
+        node_idxs[idx + 0],
+        node_idxs[idx + 1],
+        node_idxs[idx + 2],
+        node_idxs[idx + 3],
+        node_idxs[idx + 4],
+    };
+    const int outputs[2] = { raw_idxs[2], raw_idxs[4] };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 5, fusion->ops.data(), outputs, 2)) {
+        return false;
+    }
+    if (ggml_node_get_use_count(gf, raw_idxs[0]) != 1 ||
+        ggml_node_get_use_count(gf, raw_idxs[1]) != 1 ||
+        ggml_node_get_use_count(gf, raw_idxs[3]) != 1) {
+        return false;
+    }
+
+    // Reject external inputs that view elided intermediates, or w_norm viewing hc.
+    auto views_any = [](const ggml_tensor * t, const ggml_tensor * a, const ggml_tensor * b,
+                        const ggml_tensor * c, const ggml_tensor * d) {
+        for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+            if (cur == a || cur == b || cur == c || cur == d) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (views_any(raw_post, u, sc, rms, nullptr) ||
+        views_any(x,        u, sc, rms, nullptr) ||
+        views_any(residual, u, sc, rms, nullptr) ||
+        views_any(w_norm,   u, sc, rms, hc)) {
+        return false;
+    }
+
+    if (raw_post->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+        x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || hc->type != GGML_TYPE_F32 ||
+        rms->type != GGML_TYPE_F32 || w_norm->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    if (n_embd <= 0 || (n_embd % 4) != 0 || n_embd > INT32_MAX ||
+        n_tokens < 0 || n_tokens > INT32_MAX ||
+        x->ne[2] != 1 || x->ne[3] != 1) {
+        return false;
+    }
+    if (residual->ne[0] != n_embd || residual->ne[1] != 4 ||
+        residual->ne[2] != n_tokens || residual->ne[3] != 1) {
+        return false;
+    }
+    if (raw_post->ne[0] != 4 || raw_post->ne[1] != n_tokens ||
+        raw_post->ne[2] != 1 || raw_post->ne[3] != 1) {
+        return false;
+    }
+    if (u->ne[0] != 4 || u->ne[1] != n_tokens || u->ne[2] != 1 || u->ne[3] != 1 ||
+        sc->ne[0] != 4 || sc->ne[1] != n_tokens || sc->ne[2] != 1 || sc->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_are_same_shape(hc, residual) || !ggml_are_same_shape(rms, hc) || !ggml_are_same_shape(mul, hc)) {
+        return false;
+    }
+    if (w_norm->ne[0] != n_embd || w_norm->ne[1] <= 0 || w_norm->ne[2] <= 0 || w_norm->ne[3] != 1 ||
+        w_norm->ne[1] > INT32_MAX || w_norm->ne[2] > INT32_MAX ||
+        (4 % w_norm->ne[1]) != 0 || !ggml_can_repeat(w_norm, rms)) {
+        return false;
+    }
+
+    // Contiguous F32 rows and 16B-aligned float4 strides (4B-aligned scalar stride for raw_post).
+    if (!ggml_is_contiguous_rows(raw_post) || !ggml_is_contiguous_rows(x) ||
+        !ggml_is_contiguous_rows(residual) || !ggml_is_contiguous_rows(w_norm) ||
+        !ggml_is_contiguous_rows(hc)       || !ggml_is_contiguous_rows(mul)) {
+        return false;
+    }
+    if ((raw_post->nb[1] % sizeof(float)) != 0 ||
+        (x->nb[1]        % 16) != 0 ||
+        (residual->nb[1] % 16) != 0 || (residual->nb[2] % 16) != 0 ||
+        (w_norm->nb[1]   % 16) != 0 || (w_norm->nb[2]   % 16) != 0 ||
+        (hc->nb[1]       % 16) != 0 || (hc->nb[2]       % 16) != 0 ||
+        (mul->nb[1]      % 16) != 0 || (mul->nb[2]      % 16) != 0) {
+        return false;
+    }
+
+    // Destination slices must be non-overlapping across (ih, it) threadgroups.
+    const size_t row_bytes = (size_t) n_embd * sizeof(float);
+    if (hc->nb[1] < row_bytes || (n_tokens > 1 && hc->nb[2] < 4 * hc->nb[1]) ||
+        mul->nb[1] < row_bytes || (n_tokens > 1 && mul->nb[2] < 4 * mul->nb[1])) {
+        return false;
+    }
+
+    // STRUCTURAL mode ends here: strictly address-independent and valid at n_tokens == 0.
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    if (n_tokens <= 0) {
+        return false;
+    }
+    if (!raw_post->data || !x->data || !residual->data || !w_norm->data || !hc->data || !mul->data) {
+        return false;
+    }
+    if ((((uintptr_t) raw_post->data) % sizeof(float)) != 0 ||
+        (((uintptr_t) x->data)        % 16) != 0 ||
+        (((uintptr_t) residual->data) % 16) != 0 ||
+        (((uintptr_t) w_norm->data)   % 16) != 0 ||
+        (((uintptr_t) hc->data)       % 16) != 0 ||
+        (((uintptr_t) mul->data)      % 16) != 0) {
+        return false;
+    }
+
+    // Critical dual-output alias guard: ggml_metal_fusion_check_memory_ranges skips checking
+    // nodes[4] (mul) vs nodes[2] (hc) because is_intermediate treats nodes[2] as intermediate
+    // even though it is in outs. Explicitly reject hc vs mul, both outputs vs {x, raw_post, w_norm},
+    // mul vs residual, and partial overlap of hc vs residual (exact in-place hc == residual is safe
+    // because each thread reads residual[i] and writes hc[i] with zero cross-thread reads).
+    if (ggml_metal_fusion_overlap(hc, mul)) {
+        return false;
+    }
+    if (ggml_metal_fusion_overlap(hc,  x)        ||
+        ggml_metal_fusion_overlap(hc,  raw_post) ||
+        ggml_metal_fusion_overlap(hc,  w_norm)   ||
+        ggml_metal_fusion_overlap(mul, x)        ||
+        ggml_metal_fusion_overlap(mul, raw_post) ||
+        ggml_metal_fusion_overlap(mul, w_norm)   ||
+        ggml_metal_fusion_overlap(mul, residual)) {
+        return false;
+    }
+    if (ggml_metal_fusion_overlap(hc, residual)) {
+        const bool exact_inplace =
+            hc->data  == residual->data  &&
+            hc->nb[0] == residual->nb[0] &&
+            hc->nb[1] == residual->nb[1] &&
+            hc->nb[2] == residual->nb[2];
+        if (!exact_inplace) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // UNARY(sigmoid) + MUL -> x * sigmoid(g)
 static bool ggml_metal_fusion_check_sigmoid_mul(
         const ggml_metal_fusion       * fusion,
@@ -2495,6 +2696,9 @@ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_A
 static const std::vector<ggml_op> ops_mul_mat_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_mul_mat_dsv4_hc_pre = { GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
 static const std::vector<ggml_op> ops_dsv4_hc_post_sigmoid = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+static const std::vector<ggml_op> ops_dsv4_hc_post_rms_norm_mul = {
+    GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+};
 static const std::vector<ggml_op> ops_sigmoid_mul = { GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_sigmoid_mul_add = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_add_softplus_mul = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
@@ -2574,6 +2778,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_DSV4_HC_PRE, ops_mul_mat_dsv4_hc_pre, {}, true, ggml_metal_fusion_check_mul_mat_dsv4_hc_pre },
 
     { GGML_METAL_FUSION_DSV4_HC_POST_SIGMOID, ops_dsv4_hc_post_sigmoid, {}, true, ggml_metal_fusion_check_dsv4_hc_post_sigmoid },
+    { GGML_METAL_FUSION_DSV4_HC_POST_RMS_NORM_MUL, ops_dsv4_hc_post_rms_norm_mul, {2}, true, ggml_metal_fusion_check_dsv4_hc_post_rms_norm_mul },
     { GGML_METAL_FUSION_SIGMOID_MUL,          ops_sigmoid_mul,          {}, true, ggml_metal_fusion_check_sigmoid_mul },
     { GGML_METAL_FUSION_SIGMOID_MUL_ADD,      ops_sigmoid_mul_add,      {}, true, ggml_metal_fusion_check_sigmoid_mul_add },
     { GGML_METAL_FUSION_ADD_SOFTPLUS_MUL,     ops_add_softplus_mul,     {}, true, ggml_metal_fusion_check_add_softplus_mul },
@@ -2641,7 +2846,8 @@ static void ggml_metal_fusion_add_pattern_alloc_deps(
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
         ggml_cgraph * gf,
         int node_idx,
-        int span) {
+        int span,
+        const ggml_metal_fusion * fusion) {
     const int last_node = node_idx + span - 1;
 
     // keep all external inputs alive until the fused output
@@ -2656,6 +2862,24 @@ static void ggml_metal_fusion_add_pattern_alloc_deps(
         }
         seen.insert(node);
     }
+
+    // For dual-output HC_POST + RMS_NORM + MUL, keep the secondary output (hc) alive until mul
+    // so the graph allocator cannot reuse hc's buffer for mul when hc has no external consumer.
+    if (fusion && fusion->id == GGML_METAL_FUSION_DSV4_HC_POST_RMS_NORM_MUL &&
+        ggml_get_unary_op(gf->nodes[node_idx]) == GGML_UNARY_OP_SIGMOID) {
+        int non_empty = 0;
+        for (int j = 0; j < span; ++j) {
+            ggml_tensor * node = gf->nodes[node_idx + j];
+            if (ggml_op_is_empty(node->op)) {
+                continue;
+            }
+            if (non_empty == 2) {
+                add_alloc_dep(user_data, node, gf->nodes[last_node]);
+                break;
+            }
+            non_empty++;
+        }
+    }
 }
 
 void ggml_metal_fusion_add_alloc_deps(
@@ -2663,22 +2887,28 @@ void ggml_metal_fusion_add_alloc_deps(
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
         ggml_cgraph * gf) {
     for (int i = 0; i < gf->n_nodes; ++i) {
+        const ggml_metal_fusion * best_fusion = nullptr;
         int best_ops = 0;
         int best_span = 0;
 
         for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
+            if (fusion.id == GGML_METAL_FUSION_DSV4_HC_POST_RMS_NORM_MUL &&
+                ggml_metal_fusion_hc_post_norm_disabled()) {
+                continue;
+            }
             if ((int) fusion.ops.size() <= best_ops) {
                 continue;
             }
             const int span = ggml_metal_fusion_match_alloc_span(gf, i, fusion);
             if (span > 0) {
-                best_ops  = (int) fusion.ops.size();
-                best_span = span;
+                best_fusion = &fusion;
+                best_ops    = (int) fusion.ops.size();
+                best_span   = span;
             }
         }
 
         if (best_span > 0) {
-            ggml_metal_fusion_add_pattern_alloc_deps(user_data, add_alloc_dep, gf, i, best_span);
+            ggml_metal_fusion_add_pattern_alloc_deps(user_data, add_alloc_dep, gf, i, best_span, best_fusion);
             i += best_span - 1;
         }
     }

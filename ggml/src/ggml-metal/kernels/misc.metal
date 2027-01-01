@@ -913,6 +913,93 @@ kernel void kernel_dsv4_hc_post_f32(
     }
 }
 
+// Dual-output fused kernel for UNARY(sigmoid) + SCALE(bias=0) + DSV4_HC_POST(nocomb) + RMS_NORM + MUL:
+//   hc[i, ih, it] = x[i, it] * (post_scale * sigmoid(post[ih, it])) + residual[i, ih, it]
+//   xn[i, ih, it] = rms_norm(hc[:, ih, it], eps) * w_norm[i, ih % w_ne1, it % w_ne2]
+// Matches kernel_rms_norm_mul_f32_4's threadgroup reduction tree to avoid fast-math drift.
+kernel void kernel_dsv4_hc_post_rms_norm_mul_f32_4(
+        constant ggml_metal_kargs_dsv4_hc_post_rms_norm_mul & args,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device const char * w_norm,
+        device       char * dst_hc,
+        device       char * dst_xn,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int ih = (int) tgpig.x;
+    const int it = (int) tgpig.y;
+
+    float post_w = *(device const float *) (post + (uint64_t) ih * args.nb_p0 + (uint64_t) it * args.nb_p1);
+    post_w = args.post_scale * (1.0f / (1.0f + exp(-post_w)));
+
+    const int w_i1 = ih & (args.w_ne1 - 1);
+    const int w_i2 = args.w_ne2 == 1 ? 0 : (it % args.w_ne2);
+
+    device const float4 * x4  = (device const float4 *) (x        + (uint64_t) it * args.nb_x1);
+    device const float4 * r4  = (device const float4 *) (residual + (uint64_t) it * args.nb_r2  + (uint64_t) ih * args.nb_r1);
+    device const float4 * w4  = (device const float4 *) (w_norm   + (uint64_t) w_i2 * args.nb_w2 + (uint64_t) w_i1 * args.nb_w1);
+    device       float4 * hc4 = (device       float4 *) (dst_hc   + (uint64_t) it * args.nb_hc2 + (uint64_t) ih * args.nb_hc1);
+    device       float4 * xn4 = (device       float4 *) (dst_xn   + (uint64_t) it * args.nb_xn2 + (uint64_t) ih * args.nb_xn1);
+
+    float sumf = 0.0f;
+
+    if (args.n_embd_4 <= (int) ntg.x) {
+        float4 out_val = float4(0.0f);
+        if ((int) tpitg.x < args.n_embd_4) {
+            out_val = x4[tpitg.x] * post_w + r4[tpitg.x];
+            hc4[tpitg.x] = out_val;
+            sumf = dot(out_val, out_val);
+        }
+        sumf = simd_sum(sumf);
+
+        if (ntg.x > 32) {
+            if (tiisg == 0) {
+                shmem_f32[sgitg] = sumf;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const ushort nsg = ntg.x / 32;
+            sumf = tiisg < nsg ? shmem_f32[tiisg] : 0.0f;
+            sumf = simd_sum(sumf);
+        }
+
+        const float mean  = sumf / (float) args.n_embd;
+        const float scale = 1.0f / sqrt(mean + args.eps);
+
+        if ((int) tpitg.x < args.n_embd_4) {
+            xn4[tpitg.x] = (out_val * scale) * w4[tpitg.x];
+        }
+    } else {
+        for (int i00 = (int) tpitg.x; i00 < args.n_embd_4; i00 += (int) ntg.x) {
+            const float4 out_val = x4[i00] * post_w + r4[i00];
+            hc4[i00] = out_val;
+            sumf += dot(out_val, out_val);
+        }
+        sumf = simd_sum(sumf);
+
+        if (ntg.x > 32) {
+            if (tiisg == 0) {
+                shmem_f32[sgitg] = sumf;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const ushort nsg = ntg.x / 32;
+            sumf = tiisg < nsg ? shmem_f32[tiisg] : 0.0f;
+            sumf = simd_sum(sumf);
+        }
+
+        const float mean  = sumf / (float) args.n_embd;
+        const float scale = 1.0f / sqrt(mean + args.eps);
+
+        for (int i00 = (int) tpitg.x; i00 < args.n_embd_4; i00 += (int) ntg.x) {
+            xn4[i00] = (hc4[i00] * scale) * w4[i00];
+        }
+    }
+}
+
 constant bool FC_top_k_mask_has_score  [[function_constant(FC_TOP_K_MASK + 0)]];
 constant bool FC_top_k_mask_has_blocks [[function_constant(FC_TOP_K_MASK + 1)]];
 constant bool FC_top_k_mask_has_extra  [[function_constant(FC_TOP_K_MASK + 2)]];

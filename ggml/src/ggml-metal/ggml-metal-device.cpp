@@ -55,6 +55,7 @@ enum ggml_metal_pipeline_hot_kind : uint8_t {
     GGML_METAL_HOT_ROPE,
     GGML_METAL_HOT_GDN,
     GGML_METAL_HOT_GDN_NAX,
+    GGML_METAL_HOT_DSV4_HC_POST_RMS_NORM_MUL,
 };
 
 struct ggml_metal_pipeline_hot_key {
@@ -944,6 +945,33 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_sig
 
         ggml_metal_cv_free(cv);
     }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_rms_norm_mul(ggml_metal_library_t lib) {
+    const ggml_metal_pipeline_hot_key hot_key = {
+        (uint64_t) GGML_METAL_HOT_DSV4_HC_POST_RMS_NORM_MUL,
+        0,
+        0,
+    };
+
+    ggml_metal_pipeline_with_params res;
+    if (ggml_metal_library_hot_get(lib, hot_key, &res)) {
+        return res;
+    }
+
+    const char * base = "kernel_dsv4_hc_post_rms_norm_mul_f32_4";
+    const char * name = base;
+
+    res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    res.smem = 32*sizeof(float);
+
+    ggml_metal_library_hot_put(lib, hot_key, res);
 
     return res;
 }
