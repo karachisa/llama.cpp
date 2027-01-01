@@ -258,6 +258,7 @@ struct mock_mtp_unroll_input : public llm_graph_input_i {
 };
 
 struct mock_graph_context : public llm_graph_context {
+    int32_t & non_unroll_builds;
     int32_t & norm_pin_mismatches;
     int32_t & norm_pin_checks;
     int32_t & last_unroll_nodes;
@@ -267,6 +268,7 @@ struct mock_graph_context : public llm_graph_context {
     mock_graph_context(
             const llm_graph_params & params,
             int32_t & unroll_builds,
+            int32_t & non_unroll_builds,
             int32_t & norm_pin_mismatches,
             int32_t & norm_pin_checks,
             int32_t & last_unroll_nodes,
@@ -274,6 +276,7 @@ struct mock_graph_context : public llm_graph_context {
             int32_t extra_norm_nodes,
             int32_t extra_chain_ops) :
         llm_graph_context(params),
+        non_unroll_builds(non_unroll_builds),
         norm_pin_mismatches(norm_pin_mismatches),
         norm_pin_checks(norm_pin_checks),
         last_unroll_nodes(last_unroll_nodes),
@@ -284,6 +287,7 @@ struct mock_graph_context : public llm_graph_context {
             build_unrolled(params);
             return;
         }
+        non_unroll_builds++;
 
         // Minimal non-unrolled graph for reserve / process_ubatch / decode / pool growth tests.
         auto inp = std::make_unique<llm_graph_input_embd>(hparams.n_embd_inp());
@@ -292,31 +296,51 @@ struct mock_graph_context : public llm_graph_context {
         res->t_inp_tokens = inp->tokens;
 
         ggml_tensor * cur = ggml_cast(ctx0, inp->tokens, GGML_TYPE_F32);
+        // Reduce across all tokens so any stale/mismatched input token alters the output logits.
+        ggml_tensor * cur_sum = ggml_sum_rows(ctx0, ggml_reshape_2d(ctx0, cur, n_tokens, 1));
         if (large_scratch) {
             // Allocate a 16 MiB intermediate tensor on MTL0 to force shared GPU pool reallocation (pool->gen++).
             ggml_tensor * big = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1024, 4096);
             big = ggml_scale(ctx0, big, 0.0f);
             cb(big, "norm", 1);
-            cur = ggml_add(ctx0, ggml_reshape_1d(ctx0, cur, n_tokens), ggml_view_1d(ctx0, big, 1, 0));
+            cur_sum = ggml_add(ctx0, ggml_reshape_1d(ctx0, cur_sum, 1), ggml_view_1d(ctx0, big, 1, 0));
         } else {
             // Reserve a modest 64 KiB baseline scratch on MTL0 (like a real model's sched_reserve)
             // without moving cur/logits off CPU, so both CPU and MTL0 pools cover n_keep=0..4.
             ggml_tensor * gpu_pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 128, 128);
             gpu_pad = ggml_scale(ctx0, gpu_pad, 0.0f);
             cb(gpu_pad, "norm", 1);
+            if (ubatch.n_tokens < 32) {
+                ggml_backend_t b = ggml_backend_sched_get_tensor_backend(params.sched, gpu_pad);
+                norm_pin_checks++;
+                if (b == nullptr || ggml_backend_get_device(b) != model.dev_layer(1)) {
+                    norm_pin_mismatches++;
+                }
+            }
             ggml_build_forward_expand(gf, gpu_pad);
         }
 
         const int64_t n_vocab = model.vocab.n_tokens();
-        ggml_tensor * logits = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur, 1, 0), 1, 1),
+        ggml_tensor * logits = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur_sum, 1, 0), 1, 1),
                 ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab, std::max<int64_t>(1, n_outputs)));
+        // Add a deterministic offset depending on n_tokens and n_outputs to catch wrong cache keys.
+        logits = ggml_scale(ctx0, logits, 1.0f);
+        logits = ggml_add(ctx0, logits, ggml_scale(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur_sum, 1, 0), 1, 1), 0.0f));
         ggml_set_output(logits);
         ggml_backend_sched_set_tensor_backend(params.sched, logits, params.backend_cpu);
         res->t_logits = logits;
         ggml_build_forward_expand(gf, logits);
 
+        if (cparams.embeddings) {
+            ggml_tensor * embd = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur_sum, 1, 0), 1, 1),
+                    ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, n_tokens));
+            cb(embd, "result_embd", -1);
+            res->t_embd = embd;
+            ggml_build_forward_expand(gf, embd);
+        }
+
         if (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked) {
-            ggml_tensor * hn = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur, 1, 0), 1, 1),
+            ggml_tensor * hn = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur_sum, 1, 0), 1, 1),
                     ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_nextn(), n_tokens));
             res->t_h_nextn = hn;
             ggml_build_forward_expand(gf, hn);
@@ -434,6 +458,7 @@ struct mock_graph_context : public llm_graph_context {
 
 struct dummy_qwen4_mtp_model : public llama_model_base {
     mutable int32_t unroll_builds = 0;
+    mutable int32_t non_unroll_builds = 0;
     mutable int32_t norm_pin_mismatches = 0;
     mutable int32_t norm_pin_checks = 0;
     mutable int32_t last_unroll_nodes = 0;
@@ -542,6 +567,7 @@ struct dummy_qwen4_mtp_model : public llama_model_base {
         return std::make_unique<mock_graph_context>(
                 params,
                 unroll_builds,
+                non_unroll_builds,
                 norm_pin_mismatches,
                 norm_pin_checks,
                 last_unroll_nodes,
@@ -687,6 +713,20 @@ static bool run_async_decode_no_output(llama_context & ctx, llama_seq_id seq_id,
     return mem->seq_rm(seq_id, pos0, -1);
 }
 
+static bool reset_synthetic_h_rows(llama_context & ctx_src) {
+    const int64_t n_embd_nextn = ctx_src.get_model().hparams.n_embd_nextn();
+    std::vector<float> rows((size_t) 8 * n_embd_nextn, 0.0f);
+    for (int64_t r = 0; r < 8; ++r) {
+        for (int64_t c = 0; c < n_embd_nextn; ++c) {
+            rows[(size_t) r * n_embd_nextn + c] = 0.1f * (float) ((r + c) % 5);
+        }
+        // Distinct dominant peak per row so changing h_rows directly changes step-0 argmax.
+        const int64_t peak_col = (r * 4 + 1) % n_embd_nextn;
+        rows[(size_t) r * n_embd_nextn + peak_col] = 12.0f;
+    }
+    return ctx_src.set_h_nextn_rows(0, 8, rows.data());
+}
+
 static bool make_ctx_pair(
         dummy_qwen4_mtp_model & model,
         bool share_compute_bufs,
@@ -707,17 +747,7 @@ static bool make_ctx_pair(
         return false;
     }
 
-    const int64_t n_embd_nextn = model.hparams.n_embd_nextn();
-    std::vector<float> rows((size_t) 8 * n_embd_nextn, 0.0f);
-    for (int64_t r = 0; r < 8; ++r) {
-        for (int64_t c = 0; c < n_embd_nextn; ++c) {
-            rows[(size_t) r * n_embd_nextn + c] = 0.1f * (float) ((r + c) % 5);
-        }
-        // Distinct dominant peak per row so changing h_rows directly changes step-0 argmax.
-        const int64_t peak_col = (r * 4 + 1) % n_embd_nextn;
-        rows[(size_t) r * n_embd_nextn + peak_col] = 12.0f;
-    }
-    if (!ctx_src->set_h_nextn_rows(0, 8, rows.data())) {
+    if (!reset_synthetic_h_rows(*ctx_src)) {
         return false;
     }
 
@@ -780,16 +810,20 @@ int main() {
         check(env_unset("LLAMA_MTP_UNROLL_CACHE_DISABLE"), "unsetenv_disable");
     }
 
-    // 2. Cache enabled (default): alternating n_keep, bit-exact parity, LRU eviction,
+    // 2. Cache enabled (explicit LLAMA_MTP_UNROLL_CACHE_CAP=4 to verify LRU eviction at 4):
+    //    alternating n_keep, bit-exact parity, LRU eviction,
     //    non-unroll non-growing reuse, pool->gen invalidation, graph_reserve clear, n_seq=2 bypass.
     {
+        check(env_set("LLAMA_MTP_UNROLL_CACHE_CAP", "4"), "setenv_unroll_cap_4");
         dummy_qwen4_mtp_model model(mparams);
         std::unique_ptr<llama_context> ctx_src, ctx_dft;
         const bool pair_ok = make_ctx_pair(model, true, ctx_src, ctx_dft) && ctx_src && ctx_dft;
         check(pair_ok, "make_ctx_pair_enabled");
         if (!pair_ok) {
+            env_unset("LLAMA_MTP_UNROLL_CACHE_CAP");
             return 1;
         }
+        check(ctx_dft->get_mtp_unroll_cache_cap() == 4, "unroll_cap_env_4");
         check(seed_seq(*ctx_dft, 0, prior), "seed_seq_enabled_0");
         check(seed_seq(*ctx_dft, 1, prior), "seed_seq_enabled_1");
 
@@ -822,8 +856,10 @@ int main() {
             check(model.unroll_builds == 5, "lru_no_rebuild_for_2_0_3");
 
             // 1 was evicted and must miss once.
+            check(ctx_dft->get_mtp_unroll_cache_evictions() == 1, "lru_evictions_1");
             check(run_unroll_round(*ctx_dft, { 0 }, { 1 }, n_steps, (llama_pos) prior, 34, toks), "lru_miss_1");
             check(ctx_dft->get_mtp_unroll_cache_misses() == 6, "lru_misses_after_1");
+            check(ctx_dft->get_mtp_unroll_cache_evictions() == 2, "lru_evictions_2");
             check(model.unroll_builds == 6, "lru_build_after_1");
         }
 
@@ -1011,6 +1047,7 @@ int main() {
 
         ctx_dft.reset();
         ctx_src.reset();
+        check(env_unset("LLAMA_MTP_UNROLL_CACHE_CAP"), "unsetenv_unroll_cap_4");
     }
 
     // 3. Standalone draft context (not sharing parent compute buffers) clean lifecycle teardown.
@@ -1064,19 +1101,244 @@ int main() {
         ctx_src.reset();
     }
 
-    // Print exact compiled structural byte footprint per slot for draft_max_nodes = 1536.
-    const size_t draft_max_nodes = 1536;
-    const size_t max_split_inputs = 30;
-    const size_t nodes_size = draft_max_nodes + draft_max_nodes * max_split_inputs * 2;
-    const size_t ctx_buf = draft_max_nodes * max_split_inputs * 2 * sizeof(ggml_tensor)
-            + ggml_graph_overhead_custom(draft_max_nodes, false);
-    const size_t ids_buf = 4 * nodes_size * sizeof(int);
-    const size_t res_meta_1536 = ggml_tensor_overhead() * draft_max_nodes
-            + ggml_graph_overhead_custom(draft_max_nodes, false);
-    printf("footprint(draft_max_nodes=%zu): sizeof(ggml_tensor)=%zu ctx_buf=%zu ids_buf=%zu res_meta_1536=%zu slot_approx=%.2f MiB x4=%.2f MiB\n",
-            draft_max_nodes, sizeof(ggml_tensor), ctx_buf, ids_buf, res_meta_1536,
-            (ctx_buf + ids_buf + res_meta_1536) / (1024.0 * 1024.0),
-            4.0 * (ctx_buf + ids_buf + res_meta_1536) / (1024.0 * 1024.0));
+    // 5. LLAMA_MTP_UNROLL_CACHE_CAP default (8) and clamping [1, 12], plus
+    //    multi-slot decode verify graph cache tests (T=3,4,5,4,5,3 parity, LRU eviction,
+    //    async cross-scheduler switching, pool->gen++ invalidation, norm pinning, embeddings bypass).
+    {
+        // 5a. Cap default and clamping.
+        {
+            dummy_qwen4_mtp_model model(mparams);
+            std::unique_ptr<llama_context> ctx_src, ctx_dft;
+            check(make_ctx_pair(model, true, ctx_src, ctx_dft) && ctx_src && ctx_dft, "cap_default_pair");
+            check(ctx_dft->get_mtp_unroll_cache_cap() == 8, "unroll_cap_default_8");
+            ctx_dft.reset();
+            ctx_src.reset();
+
+            check(env_set("LLAMA_MTP_UNROLL_CACHE_CAP", "0"), "setenv_unroll_cap_0");
+            check(make_ctx_pair(model, true, ctx_src, ctx_dft) && ctx_src && ctx_dft, "cap_low_pair");
+            check(ctx_dft->get_mtp_unroll_cache_cap() == 1, "unroll_cap_clamp_low_1");
+            ctx_dft.reset();
+            ctx_src.reset();
+
+            check(env_set("LLAMA_MTP_UNROLL_CACHE_CAP", "99"), "setenv_unroll_cap_99");
+            check(make_ctx_pair(model, true, ctx_src, ctx_dft) && ctx_src && ctx_dft, "cap_high_pair");
+            check(ctx_dft->get_mtp_unroll_cache_cap() == 12, "unroll_cap_clamp_high_12");
+            ctx_dft.reset();
+            ctx_src.reset();
+            check(env_unset("LLAMA_MTP_UNROLL_CACHE_CAP"), "unsetenv_unroll_cap_clamp");
+        }
+
+        auto run_verify_decode = [](llama_context & ctx, llama_seq_id seq_id, llama_pos pos0, uint32_t n_tok,
+                llama_token tok_base, bool all_out, std::vector<float> & out_logits) -> bool {
+            llama_memory_t mem = ctx.get_memory();
+            llama_batch_ext batch(n_tok, 0, 0, (llama_seq_id) ctx.n_seq_max(), mem, 64, 1);
+            for (uint32_t i = 0; i < n_tok; ++i) {
+                const int32_t idx = batch.add_token(seq_id);
+                batch.set_token_id(idx, (llama_token) ((tok_base + i) % 64));
+                llama_pos pos[4] = { pos0 + (llama_pos) i, 0, 0, 0 };
+                batch.set_token_pos(idx, pos);
+                batch.set_output(idx, all_out || i + 1 == n_tok);
+            }
+            if (ctx.decode(batch) != 0) {
+                return false;
+            }
+            ctx.synchronize();
+            const uint32_t n_out = all_out ? n_tok : 1;
+            const int64_t n_vocab = ctx.get_model().vocab.n_tokens();
+            out_logits.resize((size_t) n_out * n_vocab);
+            for (uint32_t i = 0; i < n_out; ++i) {
+                const float * ptr = ctx.get_logits_ith((int32_t) i);
+                if (!ptr) {
+                    return false;
+                }
+                std::memcpy(out_logits.data() + (size_t) i * n_vocab, ptr, (size_t) n_vocab * sizeof(float));
+            }
+            return mem->seq_rm(seq_id, pos0, -1);
+        };
+
+        const std::vector<uint32_t> verify_seq = { 3, 4, 5, 4, 5, 3 };
+        std::vector<std::vector<float>> ref_logits;
+
+        // 5b. Reference with LLAMA_VERIFY_GRAPH_CACHE_DISABLE=1.
+        {
+            check(env_set("LLAMA_VERIFY_GRAPH_CACHE_DISABLE", "1"), "setenv_vcache_disable");
+            dummy_qwen4_mtp_model model(mparams);
+            std::unique_ptr<llama_context> ctx_src, ctx_dft;
+            check(make_ctx_pair(model, true, ctx_src, ctx_dft) && ctx_src && ctx_dft, "vcache_disabled_pair");
+            check(seed_seq(*ctx_src, 0, prior), "vcache_disabled_seed");
+
+            // Warmup reserve before resetting build counter.
+            {
+                std::vector<float> warmup_logits;
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 1, 1, true, warmup_logits), "vcache_disabled_warmup");
+            }
+            const int32_t builds_before = model.non_unroll_builds;
+            for (size_t i = 0; i < verify_seq.size(); ++i) {
+                std::vector<float> logits;
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, verify_seq[i], (llama_token) (10 + i * 3), true, logits),
+                        "vcache_disabled_step_ok");
+                ref_logits.push_back(std::move(logits));
+            }
+            check(model.non_unroll_builds == builds_before + (int32_t) verify_seq.size(), "vcache_disabled_rebuilds_all");
+            check(ctx_src->get_verify_graph_cache_size() == 0, "vcache_disabled_size_0");
+            check(ctx_src->get_verify_graph_cache_hits() == 0, "vcache_disabled_hits_0");
+            check(ctx_src->get_verify_graph_cache_misses() == 0, "vcache_disabled_misses_0");
+            check(ctx_src->get_verify_graph_cache_evictions() == 0, "vcache_disabled_evict_0");
+            ctx_dft.reset();
+            ctx_src.reset();
+            check(env_unset("LLAMA_VERIFY_GRAPH_CACHE_DISABLE"), "unsetenv_vcache_disable");
+        }
+
+        // 5c. Enabled: T=3,4,5,4,5,3 -> 3 misses, 3 hits, 0 evictions, 0 rebuilds on repeats, bit-exact parity.
+        {
+            dummy_qwen4_mtp_model model(mparams);
+            std::unique_ptr<llama_context> ctx_src, ctx_dft;
+            check(make_ctx_pair(model, true, ctx_src, ctx_dft) && ctx_src && ctx_dft, "vcache_enabled_pair");
+            check(seed_seq(*ctx_src, 0, prior), "vcache_enabled_seed_src");
+            check(seed_seq(*ctx_dft, 0, prior), "vcache_enabled_seed_dft");
+
+            // Ensure sched_reserve has already run before measuring per-step builds.
+            {
+                std::vector<float> warmup_logits;
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 1, 1, true, warmup_logits), "vcache_warmup_ok");
+            }
+            check(ctx_src->get_verify_graph_cache_size() == 1, "vcache_warmup_size_1");
+            // Reset by running graph_reserve so T=3,4,5 start from an empty cache.
+            {
+                auto mctx_full = ctx_src->get_memory()->init_full();
+                check(ctx_src->graph_reserve(4, 1, 1, mctx_full.get()) != nullptr, "vcache_reserve_clear_ok");
+                check(ctx_src->get_verify_graph_cache_size() == 0, "vcache_reserve_clears_cache");
+            }
+
+            const int32_t builds_before = model.non_unroll_builds;
+            for (size_t i = 0; i < verify_seq.size(); ++i) {
+                std::vector<float> logits;
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, verify_seq[i], (llama_token) (10 + i * 3), true, logits),
+                        "vcache_enabled_step_ok");
+                check(logits.size() == ref_logits[i].size() &&
+                        std::memcmp(logits.data(), ref_logits[i].data(), logits.size() * sizeof(float)) == 0,
+                        "vcache_bit_exact_logits");
+            }
+            check(ctx_src->get_verify_graph_cache_size() == 3, "vcache_size_3");
+            check(ctx_src->get_verify_graph_cache_misses() == 4, "vcache_misses_4_incl_warmup");
+            check(ctx_src->get_verify_graph_cache_hits() == 3, "vcache_hits_3");
+            check(ctx_src->get_verify_graph_cache_evictions() == 0, "vcache_evict_0");
+            check(model.non_unroll_builds == builds_before + 3, "vcache_zero_rebuilds_on_repeat");
+            check(model.norm_pin_checks > 0 && model.norm_pin_mismatches == 0, "vcache_norm_pin_active_sched");
+
+            // 5d. LRU eviction at cap=3: order after {3,4,5,4,5,3} is oldest [4,5,3] newest.
+            {
+                std::vector<float> logits;
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 6, 40, true, logits), "vcache_lru_insert_6");
+                check(ctx_src->get_verify_graph_cache_size() == 3, "vcache_lru_size_3");
+                check(ctx_src->get_verify_graph_cache_evictions() == 1, "vcache_lru_evict_1");
+
+                const int32_t hits_b   = ctx_src->get_verify_graph_cache_hits();
+                const int32_t builds_b = model.non_unroll_builds;
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 5, 16, true, logits), "vcache_lru_hit_5");
+                check(logits == ref_logits[2], "vcache_lru_hit_5_exact");
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 3, 25, true, logits), "vcache_lru_hit_3");
+                check(logits == ref_logits[5], "vcache_lru_hit_3_exact");
+                check(ctx_src->get_verify_graph_cache_hits() == hits_b + 2, "vcache_lru_hits_5_3");
+                check(model.non_unroll_builds == builds_b, "vcache_lru_no_rebuild_5_3");
+
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 4, 13, true, logits), "vcache_lru_miss_4");
+                check(logits == ref_logits[1], "vcache_lru_miss_4_exact");
+                check(ctx_src->get_verify_graph_cache_evictions() == 2, "vcache_lru_evict_2");
+                check(model.non_unroll_builds == builds_b + 1, "vcache_lru_rebuild_4");
+            }
+
+            // 5e. Async cross-scheduler switching on main sched / T=4 / T=5 / Draft child scheduler.
+            {
+                check(reset_synthetic_h_rows(*ctx_src), "vcache_xsched_reset_h_rows");
+                std::vector<llama_token> toks_ref, toks_after;
+                check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 20, toks_ref), "vcache_xsched_prime");
+                check(toks_ref == ref_outputs[0], "vcache_xsched_prime_exact");
+
+                const int32_t dft_hits_b = ctx_dft->get_mtp_unroll_cache_hits();
+                check(run_async_decode_no_output(*ctx_dft, 0, (llama_pos) prior, 4), "vcache_xsched_async_t4");
+                check(run_async_decode_no_output(*ctx_dft, 0, (llama_pos) prior, 5), "vcache_xsched_async_t5");
+                // T=10 bypasses verify_graph_cache and uses main sched.
+                check(run_async_decode_no_output(*ctx_dft, 0, (llama_pos) prior, 10), "vcache_xsched_async_t10");
+                check(run_async_decode_no_output(*ctx_dft, 0, (llama_pos) prior, 4), "vcache_xsched_async_t4_repeat");
+                check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 20, toks_after), "vcache_xsched_unroll");
+                check(toks_after == ref_outputs[0], "vcache_xsched_unroll_exact");
+                check(ctx_dft->get_mtp_unroll_cache_hits() == dft_hits_b + 1, "vcache_xsched_unroll_hit");
+                check(ctx_dft->get_verify_graph_cache_hits() >= 1, "vcache_xsched_verify_hit");
+            }
+
+            // 5f. 16 MiB growing graph on main sched (T=10) triggers pool->gen++ invalidation.
+            {
+                auto sched_buf_total = [](llama_context & c) -> size_t {
+                    ggml_backend_sched_t s = c.get_sched();
+                    size_t total = 0;
+                    for (int b = 0; b < ggml_backend_sched_get_n_backends(s); ++b) {
+                        total += ggml_backend_sched_get_buffer_size(s, ggml_backend_sched_get_backend(s, b));
+                    }
+                    return total;
+                };
+                std::vector<float> logits;
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 3, 10, true, logits), "vcache_pre_grow_3");
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 4, 13, true, logits), "vcache_pre_grow_4");
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 5, 16, true, logits), "vcache_pre_grow_5");
+
+                const size_t buf_before = sched_buf_total(*ctx_src);
+                model.large_scratch = true;
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 10, 5, true, logits), "vcache_grow_t10_ok");
+                model.large_scratch = false;
+                const size_t buf_after = sched_buf_total(*ctx_src);
+                check(buf_after > buf_before + 8 * 1024 * 1024, "vcache_pool_actually_grew");
+
+                const int32_t hits_b   = ctx_src->get_verify_graph_cache_hits();
+                const int32_t misses_b = ctx_src->get_verify_graph_cache_misses();
+                const int32_t builds_b = model.non_unroll_builds;
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 3, 10, true, logits), "vcache_post_grow_3");
+                check(logits == ref_logits[0], "vcache_post_grow_3_exact");
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 4, 13, true, logits), "vcache_post_grow_4");
+                check(logits == ref_logits[1], "vcache_post_grow_4_exact");
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 5, 16, true, logits), "vcache_post_grow_5");
+                check(logits == ref_logits[2], "vcache_post_grow_5_exact");
+                check(ctx_src->get_verify_graph_cache_hits() == hits_b, "vcache_post_grow_no_stale_hit");
+                check(ctx_src->get_verify_graph_cache_misses() == misses_b + 3, "vcache_post_grow_misses_3");
+                check(model.non_unroll_builds == builds_b + 3, "vcache_post_grow_rebuilt_3");
+            }
+
+            // 5g. Embeddings mode bypasses verify_graph_cache.
+            {
+                ctx_src->set_embeddings(true);
+                const int32_t hits_b   = ctx_src->get_verify_graph_cache_hits();
+                const int32_t misses_b = ctx_src->get_verify_graph_cache_misses();
+                check(run_async_decode_no_output(*ctx_src, 0, (llama_pos) prior, 3), "vcache_embd_bypass_ok");
+                ctx_src->synchronize();
+                ctx_src->set_embeddings(false);
+                check(ctx_src->get_verify_graph_cache_hits() == hits_b, "vcache_embd_bypass_hits");
+                check(ctx_src->get_verify_graph_cache_misses() == misses_b, "vcache_embd_bypass_misses");
+            }
+
+            ctx_dft.reset();
+            ctx_src.reset();
+        }
+    }
+
+    // Print exact compiled structural byte footprint per slot for draft_max_nodes = 1536 and verify_max_nodes = 12288.
+    auto print_slot_footprint = [](const char * label, size_t max_nodes, size_t cap) {
+        const size_t max_split_inputs = 30;
+        const size_t nodes_size = max_nodes + max_nodes * max_split_inputs * 2;
+        const size_t ctx_buf = max_nodes * max_split_inputs * 2 * sizeof(ggml_tensor)
+                + ggml_graph_overhead_custom(max_nodes, false);
+        const size_t ids_buf = 4 * nodes_size * sizeof(int);
+        const size_t hash_buf = max_nodes * (sizeof(ggml_tensor *) + sizeof(int) + 2 * sizeof(ggml_tensor *) + sizeof(bool));
+        const size_t res_meta = ggml_tensor_overhead() * max_nodes
+                + ggml_graph_overhead_custom(max_nodes, false);
+        const size_t slot_total = ctx_buf + ids_buf + hash_buf + res_meta;
+        printf("footprint[%s](max_nodes=%zu): sizeof(ggml_tensor)=%zu ctx_buf=%zu ids_buf=%zu hash_buf_approx=%zu res_meta=%zu slot_approx=%.2f MiB x%zu=%.2f MiB\n",
+                label, max_nodes, sizeof(ggml_tensor), ctx_buf, ids_buf, hash_buf, res_meta,
+                slot_total / (1024.0 * 1024.0),
+                cap,
+                (double) cap * slot_total / (1024.0 * 1024.0));
+    };
+    print_slot_footprint("draft", 1536, 8);
+    print_slot_footprint("verify", 12288, 3);
 
     printf("test-mtp-unroll-cache: %d failures\n", g_fails);
     return g_fails == 0 ? 0 : 1;

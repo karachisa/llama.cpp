@@ -162,7 +162,8 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+              ggml_backend_sched_t * out_sched = nullptr);
 
     int32_t process_mtp_unroll(
               const llama_batch_ext & batch_inp,
@@ -268,14 +269,14 @@ private:
     void output_reorder();
 
     // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
-    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
+    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span, ggml_backend_sched_t target_sched = nullptr);
 
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
 
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
-    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens, ggml_backend_sched_t target_sched = nullptr);
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
@@ -299,9 +300,17 @@ public:
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
     // MTP unroll draft graph cache diagnostics
-    int32_t get_mtp_unroll_cache_hits()   const { return n_mtp_unroll_cache_hits; }
-    int32_t get_mtp_unroll_cache_misses() const { return n_mtp_unroll_cache_misses; }
-    size_t  get_mtp_unroll_cache_size()   const { return mtp_unroll_cache.size(); }
+    int32_t get_mtp_unroll_cache_hits()      const { return n_mtp_unroll_cache_hits; }
+    int32_t get_mtp_unroll_cache_misses()    const { return n_mtp_unroll_cache_misses; }
+    int32_t get_mtp_unroll_cache_evictions() const { return n_mtp_unroll_cache_evictions; }
+    size_t  get_mtp_unroll_cache_size()      const { return mtp_unroll_cache.size(); }
+    size_t  get_mtp_unroll_cache_cap()       const { return mtp_unroll_cache_cap; }
+
+    // decode verify graph cache diagnostics
+    int32_t get_verify_graph_cache_hits()      const { return n_verify_graph_cache_hits; }
+    int32_t get_verify_graph_cache_misses()    const { return n_verify_graph_cache_misses; }
+    int32_t get_verify_graph_cache_evictions() const { return n_verify_graph_cache_evictions; }
+    size_t  get_verify_graph_cache_size()      const { return verify_graph_cache.size(); }
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -320,10 +329,36 @@ private:
         uint64_t last_used = 0;
     };
 
-    static constexpr size_t MTP_UNROLL_CACHE_CAP = 4;
+    struct verify_graph_cache_key {
+        uint32_t n_tokens   = 0;
+        uint32_t n_outputs  = 0;
+        uint32_t n_seqs_unq = 0;
+        bool     equal_seqs = false;
+
+        bool operator==(const verify_graph_cache_key & o) const {
+            return n_tokens   == o.n_tokens   &&
+                   n_outputs  == o.n_outputs  &&
+                   n_seqs_unq == o.n_seqs_unq &&
+                   equal_seqs == o.equal_seqs;
+        }
+    };
+
+    struct verify_graph_cache_slot {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        verify_graph_cache_key key;
+        bool     active    = false;
+        uint64_t last_used = 0;
+    };
+
+    static constexpr size_t MTP_UNROLL_CACHE_CAP_DEFAULT = 8;
+    static constexpr size_t VERIFY_GRAPH_CACHE_CAP       = 3;
 
     void mtp_unroll_cache_clear();
     mtp_unroll_cache_slot mtp_unroll_cache_create_slot();
+    bool verify_graph_cache_eligible(const llama_ubatch & ubatch, llm_graph_type gtype) const;
+    void verify_graph_cache_clear();
+    verify_graph_cache_slot verify_graph_cache_create_slot();
     ggml_status graph_compute_sched(ggml_backend_sched_t active_sched, ggml_cgraph * gf, bool batched);
 
     llm_graph_params graph_params(
@@ -472,6 +507,9 @@ private:
     // true when async work has been submitted on main `sched` since the last synchronize()
     bool sched_async_pending = false;
 
+    // last scheduler (main or cached child) with async compute submitted since the last synchronize()
+    ggml_backend_sched_t last_async_sched = nullptr;
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
@@ -521,9 +559,13 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // 4-slot draft multi-graph + child-scheduler cache for solo greedy MTP unroll
+    // draft multi-graph + child-scheduler cache for solo greedy MTP unroll
     std::vector<mtp_unroll_cache_slot> mtp_unroll_cache;
     uint64_t mtp_unroll_cache_tick = 0;
+
+    // 3-slot child-scheduler graph cache for small decode verify batches
+    std::vector<verify_graph_cache_slot> verify_graph_cache;
+    uint64_t verify_graph_cache_tick = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
@@ -566,6 +608,15 @@ private:
     // env: LLAMA_MTP_UNROLL_CACHE_DISABLE
     bool mtp_unroll_cache_disable = false;
 
+    // env: LLAMA_MTP_UNROLL_CACHE_CAP (clamped [1, 12], default 8)
+    size_t mtp_unroll_cache_cap = MTP_UNROLL_CACHE_CAP_DEFAULT;
+
+    // env: LLAMA_VERIFY_GRAPH_CACHE_DISABLE
+    bool verify_graph_cache_disable = false;
+
+    // env: LLAMA_MTP_UNROLL_STATS
+    bool mtp_unroll_stats = false;
+
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
 
@@ -583,6 +634,10 @@ private:
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
 
-    mutable int32_t n_mtp_unroll_cache_hits   = 0;
-    mutable int32_t n_mtp_unroll_cache_misses = 0;
+    mutable int32_t n_mtp_unroll_cache_hits        = 0;
+    mutable int32_t n_mtp_unroll_cache_misses      = 0;
+    mutable int32_t n_mtp_unroll_cache_evictions   = 0;
+    mutable int32_t n_verify_graph_cache_hits      = 0;
+    mutable int32_t n_verify_graph_cache_misses    = 0;
+    mutable int32_t n_verify_graph_cache_evictions = 0;
 };
