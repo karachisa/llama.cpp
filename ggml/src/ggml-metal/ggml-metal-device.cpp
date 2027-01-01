@@ -43,6 +43,7 @@ enum ggml_metal_pipeline_hot_kind : uint8_t {
     GGML_METAL_HOT_MUL_MV_Q8_0_SGR_HC_PRE,
     GGML_METAL_HOT_MUL_MV_Q8_0_HC_PRE_SPLITH,
     GGML_METAL_HOT_MUL_MV_MMA_HC_PRE,
+    GGML_METAL_HOT_MUL_MV_MMA_HC_PRE_HK,
     GGML_METAL_HOT_UNARY,
     GGML_METAL_HOT_BIN,
     GGML_METAL_HOT_NORM,
@@ -1662,6 +1663,55 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_hc_pr
     res.nr1  = GGML_METAL_MMA_TILE;
 
     ggml_metal_library_hot_put(lib, hot_key, res);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_hc_pre_hk(
+        ggml_metal_library_t lib, const ggml_tensor * op) {
+    const int ne00 = (int) op->src[0]->ne[0];
+
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1);
+    GGML_ASSERT(op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1);
+    GGML_ASSERT(ne00 >= 128 && ne00 % 32 == 0);
+
+    const ggml_metal_pipeline_hot_key hot_key = {
+        (uint64_t) GGML_METAL_HOT_MUL_MV_MMA_HC_PRE_HK |
+        ((uint64_t) (uint32_t) ne00 << 32),
+        0,
+        0,
+    };
+
+    ggml_metal_pipeline_with_params res;
+    if (ggml_metal_library_hot_get(lib, hot_key, &res)) {
+        return res;
+    }
+
+    char base[256];
+    char name[256];
+    snprintf(base, 256, "kernel_mul_mv_mma_q8_0_f32_hc_pre_hk_nt2_k4");
+    snprintf(name, 256, "%s_ne00=%d", base, ne00);
+
+    res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int32(cv, ne00, FC_MUL_MV_MMA + 4);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nsg  = 8;
+    res.smem = 4 * 4 * 64 * sizeof(float);
+    res.nr0  = GGML_METAL_MMA_TILE;
+    res.nr1  = GGML_METAL_MMA_TILE;
+
+    if (res.pipeline) {
+        ggml_metal_library_hot_put(lib, hot_key, res);
+    }
 
     return res;
 }

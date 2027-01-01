@@ -782,6 +782,129 @@ kernel void kernel_mul_mv_mma_q8_0_f32_hc_pre_nt4_rt1(
     }
 }
 
+// Fused few-row MMA (H-split 2 x K-split 4 = 8 SGs/TG, NT = 2, ne11 in [5, 8]) for Q8_0 + [RESHAPE] + DSV4_HC_PRE(gated):
+// each TG covers 8 embedding indices x all 4 HC streams x up to 8 tokens with 4 KiB shmem reduction.
+// Requires FC_mul_mv_mma_ne00 >= 128 and divisible by 32.
+[[host_name("kernel_mul_mv_mma_q8_0_f32_hc_pre_hk_nt2_k4")]]
+kernel void kernel_mul_mv_mma_q8_0_f32_hc_pre_hk_nt2_k4(
+        constant ggml_metal_kargs_mul_mv_mma_hc_pre & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * x,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    using Q = mul_mv_mma_q8_0;
+
+    constexpr short NT    = 2;
+    constexpr short K_NSG = 4;
+    constexpr short H_NSG = 4 / NT;
+
+    const short fm             = mul_mv_mma_lane_fm(tiisg);
+    const short fn             = mul_mv_mma_lane_fn(tiisg);
+    const int   i11            = (int) tgpig.y * 8;
+    const int   i_embd         = (int) tgpig.x * 8 + fm;
+    const int   i_embd_clamped = min(i_embd, args.n_embd - 1);
+
+    const short h_grp  = sgitg / K_NSG;
+    const short k_grp  = sgitg % K_NSG;
+    const short h_base = h_grp * NT;
+
+    device const ushort * x_w[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        const uint64_t r = (uint64_t) i_embd_clamped + (uint64_t) (h_base + t) * (uint64_t) args.n_embd;
+        x_w[t] = (device const ushort *) (src0 + (uint64_t) r * args.mv.nb01) + Q::a_off(fn);
+    }
+
+    device const float2 * y[2];
+    FOR_UNROLL (short e = 0; e < 2; ++e) {
+        const int r1 = min(i11 + fn + (int) e, args.mv.ne11 - 1);
+        y[e] = (device const float2 *) ((device const float *) (src1 + (uint64_t) r1 * args.mv.nb11) + Q::b_off(fm));
+    }
+
+    float acc[NT][2] = {};
+
+    const int nb = FC_mul_mv_mma_ne00 / Q::qk;
+    constexpr short us_blk = sizeof(typename Q::block) / 2;
+
+    for (int ib = k_grp; ib < nb; ib += K_NSG) {
+        float2 b0[2];
+        float2 b1[2];
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            b0[e] = y[e][ib * (Q::qk / 2)];
+            b1[e] = Q::prep_b1(y[e][ib * (Q::qk / 2) + Q::b1]);
+        }
+
+        typename Q::quants qc[NT];
+        float dc[NT];
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            device const ushort * qs = x_w[t] + ib * us_blk;
+            qc[t] = Q::prep(Q::load(qs));
+            dc[t] = as_type<half>(*(qs - Q::a_off(fn)));
+        }
+
+        simdgroup_float8x8 mp[NT];
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            mp[t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+
+        FOR_UNROLL (short s = 0; s < 4; ++s) {
+            simdgroup_float8x8 mb;
+            const float2 v0 = Q::b1_step(s) ? b1[0] : b0[0];
+            const float2 v1 = Q::b1_step(s) ? b1[1] : b0[1];
+            mb.thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
+            mb.thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                const half2 h = Q::frag(qc[t], s);
+
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+
+                simdgroup_multiply_accumulate(mp[t], ma, mb, mp[t]);
+            }
+        }
+
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            acc[t][0] = fma(dc[t], mp[t].thread_elements()[0], acc[t][0]);
+            acc[t][1] = fma(dc[t], mp[t].thread_elements()[1], acc[t][1]);
+        }
+    }
+
+    threadgroup float * red = (threadgroup float *) shmem;
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        red[((h_base + t) * K_NSG + k_grp) * 64 + 2 * tiisg + 0] = acc[t][0];
+        red[((h_base + t) * K_NSG + k_grp) * 64 + 2 * tiisg + 1] = acc[t][1];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr short TOTAL_SG = H_NSG * K_NSG;
+    for (short idx = sgitg * 32 + tiisg; idx < 64; idx += TOTAL_SG * 32) {
+        const short l  = idx / 2;
+        const short e  = idx % 2;
+        const int   ie = (int) tgpig.x * 8 + mul_mv_mma_lane_fm(l);
+        const int   r1 = i11 + mul_mv_mma_lane_fn(l) + (int) e;
+        if (ie < args.n_embd && r1 < args.mv.ne11) {
+            device const char * xb = x + (uint64_t) ie * args.nb_x0 + (uint64_t) r1 * args.nb_x2;
+            float res = 0.0f;
+            FOR_UNROLL (short h = 0; h < 4; ++h) {
+                float sum = 0.0f;
+                FOR_UNROLL (short kg = 0; kg < K_NSG; ++kg) {
+                    sum += red[(h * K_NSG + kg) * 64 + idx];
+                }
+                const float g  = 1.0f / (1.0f + exp(-sum));
+                const float xv = *(device const float *) (xb + (uint64_t) h * args.nb_x1);
+                res = fma(xv, g, res);
+            }
+            *(device float *) (dst + (uint64_t) ie * args.nb_d0 + (uint64_t) r1 * args.nb_d1) = args.hc_scale * res;
+        }
+    }
+}
+
 // q5_K scale and min of sub-block j from the 12 packed bytes, held as 3 words
 inline float2 mul_mv_mma_q5_K_scale_min(thread const uint * w, short j) {
     if (j < 4) {

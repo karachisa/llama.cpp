@@ -5165,21 +5165,21 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int64_t n_tokens : { 1, 4 }) {
         test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, 2048, n_tokens, 0.25f, true, false, true));
     }
-    // Split-H exact-bounds odd n_embd and T=5 coverage (K = 256)
-    for (int64_t n_embd : { 1, 3, 2047, 2049 }) {
-        for (int64_t n_tokens : { 1, 2, 3, 4, 5, 8 }) {
+    // Split-H exact-bounds odd n_embd and T=5..8 coverage (K = 256)
+    for (int64_t n_embd : { 1, 3, 1027, 2047, 2049 }) {
+        for (int64_t n_tokens : { 1, 2, 3, 4, 5, 6, 7, 8 }) {
             test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, n_embd, n_tokens, 0.25f));
         }
     }
-    // Split-H K != 256 fallback to MMA (K = 224, 288, 512)
+    // Split-H K != 256 fallback to MMA / MMA HK (K = 224, 288, 512)
     for (int64_t k : { 224, 288, 512 }) {
-        for (int64_t n_tokens : { 2, 3, 4, 5, 8 }) {
+        for (int64_t n_tokens : { 2, 3, 4, 5, 6, 7, 8 }) {
             test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, k, 2048, n_tokens, 0.25f));
         }
     }
-    // Split-H non-contiguous x strides (nb[1], nb[2] padded and unaligned base offset)
+    // Non-contiguous x strides (nb[1], nb[2] padded and unaligned base offset)
     for (int64_t n_embd : { 2047, 2048 }) {
-        for (int64_t n_tokens : { 2, 3, 4 }) {
+        for (int64_t n_tokens : { 2, 3, 4, 5, 6, 7, 8 }) {
             test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, n_embd, n_tokens, 0.25f, true, false, false, true));
         }
     }

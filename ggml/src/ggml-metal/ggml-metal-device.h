@@ -153,6 +153,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mm
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_scale_silu_auto(ggml_metal_library_t lib, const struct ggml_tensor * op, bool write_scale);
 bool                                   ggml_metal_mul_mat_mma_is_nsg1_nt4_rt1                     (const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_hc_pre          (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_hc_pre_hk       (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op, bool split_k, bool small_n);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_reduce     (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_tiny_m     (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg);

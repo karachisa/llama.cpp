@@ -4517,7 +4517,19 @@ static int ggml_metal_op_mul_mat_dsv4_hc_pre(ggml_metal_op_t ctx, int idx) {
     const bool can_splith =
         ne11 >= 2 && ne11 <= 4 &&
         op->src[0]->ne[0] == 256 &&
-        op->src[0]->ne[1] == 4 * n_embd &&
+        op->src[0]->ne[1] == 4 * (int64_t) n_embd &&
+        op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
+        op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+        x->ne[1] == 4 && n_embd > 0 &&
+        op->src[0]->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) &&
+        op->src[1]->nb[0] == sizeof(float) &&
+        (((uintptr_t) op->src[0]->data) % 2) == 0 &&
+        (op->src[0]->nb[1] % 2) == 0;
+
+    const bool can_mma_hk =
+        ne11 >= 5 && ne11 <= 8 &&
+        op->src[0]->ne[0] >= 128 && op->src[0]->ne[0] % 32 == 0 &&
+        op->src[0]->ne[1] == 4 * (int64_t) n_embd &&
         op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
         op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
         x->ne[1] == 4 && n_embd > 0 &&
@@ -4528,6 +4540,7 @@ static int ggml_metal_op_mul_mat_dsv4_hc_pre(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_pipeline_with_params pipeline = {};
     bool use_splith = false;
+    bool use_mma_hk = false;
     if (use_pp1) {
         pipeline = ggml_metal_library_get_pipeline_mul_mv_q8_0_sgr_hc_pre(lib, op, n_embd);
     } else if (can_splith) {
@@ -4539,8 +4552,17 @@ static int ggml_metal_op_mul_mat_dsv4_hc_pre(ggml_metal_op_t ctx, int idx) {
             pipeline = p_sh;
             use_splith = true;
         }
+    } else if (can_mma_hk) {
+        auto p_hk = ggml_metal_library_get_pipeline_mul_mv_mma_hc_pre_hk(lib, op);
+        if (p_hk.pipeline &&
+            ggml_metal_pipeline_thread_execution_width(p_hk) == 32 &&
+            ggml_metal_pipeline_max_theads_per_threadgroup(p_hk) >= 256 &&
+            p_hk.smem <= props_dev->max_theadgroup_memory_size) {
+            pipeline = p_hk;
+            use_mma_hk = true;
+        }
     }
-    if (!use_pp1 && !use_splith) {
+    if (!use_pp1 && !use_splith && !use_mma_hk) {
         pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_hc_pre(lib, op);
     }
 
@@ -4550,7 +4572,7 @@ static int ggml_metal_op_mul_mat_dsv4_hc_pre(ggml_metal_op_t ctx, int idx) {
 
     ctx->count_fusions(fusion);
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
-        const char * variant = use_pp1 ? "sgr" : (use_splith ? "splith" : "mma");
+        const char * variant = use_pp1 ? "sgr" : (use_splith ? "splith" : (use_mma_hk ? "mma_hk" : "mma"));
         GGML_LOG_DEBUG("%s: fuse: %s to %s, %d nodes (variant=%s, k=%lld, n_embd=%d, t=%lld)\n",
                 __func__, ggml_op_name(ctx->node(idx)->op), ggml_op_name(ctx->node(idx + n_fuse - 1)->op), n_fuse,
                 variant, (long long) op->src[0]->ne[0], n_embd, (long long) ne11);
@@ -4647,7 +4669,12 @@ static int ggml_metal_op_mul_mat_dsv4_hc_pre(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),          3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pre),        4);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (n_embd + 7) / 8, (ne1_1 + 7) / 8, 1, 32, 1, 1);
+    if (use_mma_hk) {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (n_embd + 7) / 8, 1, 1, 32, pipeline.nsg, 1);
+    } else {
+        ggml_metal_encoder_dispatch_threadgroups(enc, (n_embd + 7) / 8, (ne1_1 + 7) / 8, 1, 32, 1, 1);
+    }
     return n_fuse;
 }
 
