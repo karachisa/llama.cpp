@@ -383,6 +383,7 @@ struct test_case {
     virtual bool same_output(ggml_tensor * t1, ggml_tensor * t2);
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual bool use_weight_context() { return false; }
+    virtual bool use_weight_sentinels() { return true; }
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;

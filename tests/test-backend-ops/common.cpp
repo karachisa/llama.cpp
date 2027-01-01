@@ -1202,7 +1202,7 @@ test_status_t test_case::eval(ggml_backend_t backend1,
 
     // pre-graph sentinel
     add_sentinel(ctx.get());
-    if (ctx_weights) {
+    if (ctx_weights && use_weight_sentinels()) {
         add_sentinel(ctx_weights.get());
     }
 
@@ -1242,7 +1242,7 @@ test_status_t test_case::eval(ggml_backend_t backend1,
 
     // post-graph sentinel
     add_sentinel(ctx.get());
-    if (ctx_weights) {
+    if (ctx_weights && use_weight_sentinels()) {
         add_sentinel(ctx_weights.get());
     }
 

@@ -239,6 +239,62 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// MUL_MAT with src0 placed flush against a 16 KiB page boundary in its own weight buffer
+// (no trailing sentinels), so any out-of-bounds tail-row read crosses the buffer end under
+// GPU shader validation (e.g. MTL_SHADER_VALIDATION=1).
+struct test_mul_mat_exact_bounds : public test_mul_mat {
+    test_mul_mat_exact_bounds(ggml_type type_a, ggml_type type_b, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(type_a, type_b, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",exact_bounds=1";
+    }
+
+    bool use_weight_sentinels() override {
+        return false;
+    }
+
+    using test_mul_mat::build_graph;
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_context * ctx_a = ctx_weights ? ctx_weights : ctx;
+
+        constexpr size_t page_size   = 16384;
+        constexpr size_t align_bytes = 32;
+        const size_t src0_bytes = (size_t) m * ggml_row_size(type_a, k);
+        const size_t rem        = src0_bytes % page_size;
+        if (ctx_weights && rem != 0) {
+            const size_t pad_bytes = ((page_size - rem) / align_bytes) * align_bytes;
+            if (pad_bytes > 0) {
+                ggml_tensor * pad_lead = ::ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, (int64_t) (pad_bytes / sizeof(float)));
+                ggml_set_name(pad_lead, "pad_lead");
+            }
+        }
+
+        // Bypass test_case::ggml_new_tensor_2d so no trailing sentinel is appended after a.
+        ggml_tensor * a = ::ggml_new_tensor_2d(ctx_a, type_a, k, m);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, type_b, k, n);
+        if (!ggml_is_quantized(type_a)) {
+            ggml_set_param(b);
+        }
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // Keep both negative and positive values while biasing the mean away from zero,
+        // so single-element (m=1, n=1) quantized dot products do not randomly cancel near
+        // zero and inflate relative NMSE against CPU Q8_K reference.
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -0.3f, 1.0f);
+        }
+    }
+};
+
 // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_compute_type : public test_mul_mat {
     const ggml_type type_dst;
@@ -578,6 +634,71 @@ struct test_mul_mat_id : public test_case {
     }
 
     void reinit_perf_iter(ggml_context * ctx) override {
+        init_mul_mat_id_ids(ctx, n_mats, skip);
+    }
+};
+
+// MUL_MAT_ID with expert weights placed flush against a 16 KiB page boundary in their own
+// weight buffer (no trailing sentinels), so any out-of-bounds tail-row read on the last expert
+// crosses the buffer end under GPU shader validation (e.g. MTL_SHADER_VALIDATION=1).
+struct test_mul_mat_id_exact_bounds : public test_mul_mat_id {
+    test_mul_mat_id_exact_bounds(ggml_type type_a, ggml_type type_b, int n_mats, int n_used, bool b,
+            int64_t m, int64_t n, int64_t k)
+        : test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k) {}
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + ",exact_bounds=1";
+    }
+
+    bool use_weight_context() override {
+        return true;
+    }
+
+    bool use_weight_sentinels() override {
+        return false;
+    }
+
+    using test_mul_mat_id::build_graph;
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_context * ctx_a = ctx_weights ? ctx_weights : ctx;
+
+        constexpr size_t page_size   = 16384;
+        constexpr size_t align_bytes = 32;
+        const size_t src0_bytes = (size_t) n_mats * (size_t) m * ggml_row_size(type_a, k);
+        const size_t rem        = src0_bytes % page_size;
+        if (ctx_weights && rem != 0) {
+            const size_t pad_bytes = ((page_size - rem) / align_bytes) * align_bytes;
+            if (pad_bytes > 0) {
+                ggml_tensor * pad_lead = ::ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, (int64_t) (pad_bytes / sizeof(float)));
+                ggml_set_name(pad_lead, "pad_lead");
+            }
+        }
+
+        // Bypass test_case::ggml_new_tensor_3d so no trailing sentinel is appended after as.
+        ggml_tensor * as = ::ggml_new_tensor_3d(ctx_a, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+
+        ggml_tensor * b_t = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
+        ggml_set_name(b_t, "b");
+
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b_t, ids);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t, -0.3f, 1.0f);
+            }
+        }
         init_mul_mat_id_ids(ctx, n_mats, skip);
     }
 };
@@ -1996,6 +2117,51 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 128, n, 256, 0, true, true));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 128, n, 256, 256, true, true));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, true, 128, n, 768, 0, false, false));
+        }
+    }
+
+    // exact-size odd-row regression tests (src0 flush against 16 KiB buffer end, no trailing sentinels)
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t m : {1, 3}) {
+            for (int64_t k : {64, 2048}) {
+                for (int64_t n : {1, 2, 4}) {
+                    test_cases.emplace_back(new test_mul_mat_exact_bounds(type_a, GGML_TYPE_F32, m, n, k));
+                }
+            }
+            // non-multiple-of-4 K exercises the scalar kernel_mul_mv_t_t_impl path
+            test_cases.emplace_back(new test_mul_mat_exact_bounds(type_a, GGML_TYPE_F32, m, 1, 65));
+        }
+    }
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (int64_t m : {1, 3, 5, 7, 259, 513}) {
+            for (int64_t k : {256, 512, 2048}) {
+                for (int64_t n : {1, 2, 4}) {
+                    test_cases.emplace_back(new test_mul_mat_exact_bounds(type_a, GGML_TYPE_F32, m, n, k));
+                }
+            }
+        }
+    }
+    // MUL_MAT_ID with odd ne01 at exact buffer bounds (n_used == n_mats so the last expert always runs)
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (int64_t m : {1, 3, 5, 7, 259, 513}) {
+            for (int64_t k : {256, 512, 2048}) {
+                for (int64_t n : {1, 2}) {
+                    test_cases.emplace_back(new test_mul_mat_id_exact_bounds(type_a, GGML_TYPE_F32, 4, 4, false, m, n, k));
+                }
+            }
+        }
+    }
+    for (int64_t m : {1, 3, 5, 7}) {
+        test_cases.emplace_back(new test_mul_mat_id_exact_bounds(GGML_TYPE_Q5_K, GGML_TYPE_F32, 4, 4, false, m, 1, 512));
+        test_cases.emplace_back(new test_mul_mat_id_exact_bounds(GGML_TYPE_Q5_K, GGML_TYPE_F32, 4, 4, false, m, 1, 2048));
+    }
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t m : {1, 3}) {
+            for (int64_t k : {64, 65, 2048}) {
+                for (int64_t n : {1, 2}) {
+                    test_cases.emplace_back(new test_mul_mat_id_exact_bounds(type_a, GGML_TYPE_F32, 4, 4, false, m, n, k));
+                }
+            }
         }
     }
 
