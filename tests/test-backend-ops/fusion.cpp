@@ -1782,16 +1782,17 @@ struct test_hc_up_dsv4_hc_pre : public test_case {
     const bool      gated;
     const bool      gate_multi_use;
     const bool      x_alias_gate;
+    const bool      x_noncontig;
 
     std::vector<ggml_tensor *> verify;
 
     test_hc_up_dsv4_hc_pre(
             ggml_type wtype, int64_t k, int64_t n_embd, int64_t n_tokens,
             float scale = 0.25f, bool gated = true, bool gate_multi_use = false,
-            bool x_alias_gate = false)
+            bool x_alias_gate = false, bool x_noncontig = false)
         : wtype(wtype), k(k), n_embd(n_embd), n_tokens(n_tokens),
           scale(scale), gated(gated), gate_multi_use(gate_multi_use),
-          x_alias_gate(x_alias_gate) {}
+          x_alias_gate(x_alias_gate), x_noncontig(x_noncontig) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1799,7 +1800,7 @@ struct test_hc_up_dsv4_hc_pre : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR8(wtype, k, n_embd, n_tokens, scale, gated, gate_multi_use, x_alias_gate);
+        return VARS_TO_STR9(wtype, k, n_embd, n_tokens, scale, gated, gate_multi_use, x_alias_gate, x_noncontig);
     }
 
     bool run_whole_graph() override { return true; }
@@ -1813,11 +1814,18 @@ struct test_hc_up_dsv4_hc_pre : public test_case {
         constexpr int64_t n_hc = 4;
         verify.clear();
 
-        ggml_tensor * x  = x_alias_gate ? nullptr : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
-        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
-        if (x) {
+        ggml_tensor * x = nullptr;
+        if (!x_alias_gate) {
+            if (x_noncontig) {
+                ggml_tensor * x_pad = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd + 7, n_hc + 2, n_tokens);
+                ggml_set_name(x_pad, "x_pad");
+                x = ggml_view_3d(ctx, x_pad, n_embd, n_hc, n_tokens, x_pad->nb[1], x_pad->nb[2], 3 * sizeof(float));
+            } else {
+                x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+            }
             ggml_set_name(x, "x");
         }
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
         ggml_set_name(lo, "lo");
 
         ggml_tensor * mixed = nullptr;
@@ -5156,6 +5164,24 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // Negative fallback: x aliases gate_in (x == g == reshape(mm)) at pp1 (T=1) and pp4 (T=4)
     for (int64_t n_tokens : { 1, 4 }) {
         test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, 2048, n_tokens, 0.25f, true, false, true));
+    }
+    // Split-H exact-bounds odd n_embd and T=5 coverage (K = 256)
+    for (int64_t n_embd : { 1, 3, 2047, 2049 }) {
+        for (int64_t n_tokens : { 1, 2, 3, 4, 5, 8 }) {
+            test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, n_embd, n_tokens, 0.25f));
+        }
+    }
+    // Split-H K != 256 fallback to MMA (K = 224, 288, 512)
+    for (int64_t k : { 224, 288, 512 }) {
+        for (int64_t n_tokens : { 2, 3, 4, 5, 8 }) {
+            test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, k, 2048, n_tokens, 0.25f));
+        }
+    }
+    // Split-H non-contiguous x strides (nb[1], nb[2] padded and unaligned base offset)
+    for (int64_t n_embd : { 2047, 2048 }) {
+        for (int64_t n_tokens : { 2, 3, 4 }) {
+            test_cases.emplace_back(new test_hc_up_dsv4_hc_pre(GGML_TYPE_Q8_0, 256, n_embd, n_tokens, 0.25f, true, false, false, true));
+        }
     }
     // Combined A1 + A2 build_hc_mix chain
     for (int64_t n_tokens : { 1, 4, 8, 9 }) {

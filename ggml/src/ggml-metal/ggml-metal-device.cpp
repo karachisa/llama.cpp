@@ -41,6 +41,7 @@ enum ggml_metal_pipeline_hot_kind : uint8_t {
     GGML_METAL_HOT_MUL_MV_Q8_0_MT_SCALE_SILU,
     GGML_METAL_HOT_MUL_MV_MMA_SCALE_SILU,
     GGML_METAL_HOT_MUL_MV_Q8_0_SGR_HC_PRE,
+    GGML_METAL_HOT_MUL_MV_Q8_0_HC_PRE_SPLITH,
     GGML_METAL_HOT_MUL_MV_MMA_HC_PRE,
     GGML_METAL_HOT_UNARY,
     GGML_METAL_HOT_BIN,
@@ -2083,6 +2084,48 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_sgr_
     res.smem = 0;
 
     ggml_metal_library_hot_put(lib, hot_key, res);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_hc_pre_splith(
+        ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[0]->ne[0] == 256);
+    GGML_ASSERT(op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1);
+    GGML_ASSERT(op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1);
+
+    const int ne11 = (int) op->src[1]->ne[1];
+    GGML_ASSERT(ne11 >= 2 && ne11 <= 4);
+
+    const ggml_metal_pipeline_hot_key hot_key = {
+        (uint64_t) GGML_METAL_HOT_MUL_MV_Q8_0_HC_PRE_SPLITH |
+        ((uint64_t) (uint8_t) ne11 << 8),
+        0,
+        0,
+    };
+
+    ggml_metal_pipeline_with_params res;
+    if (ggml_metal_library_hot_get(lib, hot_key, &res)) {
+        return res;
+    }
+
+    char name[256];
+    snprintf(name, 256, "kernel_mul_mv_q8_0_f32_hc_pre_splith_t%d", ne11);
+
+    res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.nr0  = 2;
+    res.nr1  = ne11;
+    res.nsg  = 4;
+    res.smem = (size_t) (2 * ne11 * 4) * sizeof(float);
+
+    if (res.pipeline) {
+        ggml_metal_library_hot_put(lib, hot_key, res);
+    }
 
     return res;
 }

@@ -1143,6 +1143,130 @@ kernel void kernel_mul_mv_q8_0_f32_sgr_hc_pre(
     }
 }
 
+// 2-byte-aligned unpack of 8 int8_t weights from block_q8_0::qs + il*8
+static inline void helper_mv_load_q8_8_as_f4(device const int8_t * qs, thread float4 & q0, thread float4 & q1) {
+    device const ushort * qp = (device const ushort *) qs;
+    const char2 c0 = as_type<char2>(qp[0]);
+    const char2 c1 = as_type<char2>(qp[1]);
+    const char2 c2 = as_type<char2>(qp[2]);
+    const char2 c3 = as_type<char2>(qp[3]);
+    q0 = float4(c0.x, c0.y, c1.x, c1.y);
+    q1 = float4(c2.x, c2.y, c3.x, c3.y);
+}
+
+// Fused Q8_0 mat-vec + [RESHAPE] + DSV4_HC_PRE(gated) for K == 256 and T in {2, 3, 4}:
+// fixed 4 simdgroups/TG (128 threads, 1 SG per HC stream h = 0..3), I_PER_TG = 2,
+// 8 Q8_0 blocks mapped 1:1 to ix = 0..7, dynamic shmem = I_PER_TG * R1 * 4 * sizeof(float) = 32 * R1 bytes
+template<short I_PER_TG, short R1, bool VEC, bool YLOOP>
+kernel void kernel_mul_mv_q8_0_f32_hc_pre_splith(
+        constant ggml_metal_kargs_mul_mv_hc_pre & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * x,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+
+    const short h = sgitg;
+    const int i0_base = (int) tgpig.x * I_PER_TG;
+
+    const short ix = tiisg / (NW / NQ);
+    const short il = tiisg % (NW / NQ);
+
+    float sumf[I_PER_TG][R1];
+    FOR_UNROLL (short j = 0; j < I_PER_TG; ++j) {
+        FOR_UNROLL (short t = 0; t < R1; ++t) {
+            sumf[j][t] = 0.0f;
+        }
+    }
+
+    if constexpr (YLOOP) {
+        FOR_UNROLL (short j = 0; j < I_PER_TG; ++j) {
+            const int i0 = min(i0_base + (int) j, args.n_embd - 1);
+            const int r = i0 + (int) h * args.n_embd;
+            device const block_q8_0 * bp = (device const block_q8_0 *) (src0 + (uint64_t) r * args.mv.nb01) + ix;
+            const float d = (float) bp->d;
+            float4 q0, q1;
+            if constexpr (VEC) {
+                helper_mv_load_q8_8_as_f4(bp->qs + il * NQ, q0, q1);
+            } else {
+                device const int8_t * qs = bp->qs + il * NQ;
+                q0 = float4(qs[0], qs[1], qs[2], qs[3]);
+                q1 = float4(qs[4], qs[5], qs[6], qs[7]);
+            }
+            FOR_UNROLL (short t = 0; t < R1; ++t) {
+                const int r1 = min((int) t, args.mv.ne11 - 1);
+                device const float * yp = (device const float *) (src1 + (uint64_t) r1 * args.mv.nb11) + ix * QK8_0 + il * NQ;
+                const float4 y0 = float4(yp[0], yp[1], yp[2], yp[3]);
+                const float4 y1 = float4(yp[4], yp[5], yp[6], yp[7]);
+                sumf[j][t] = (dot(q0, y0) + dot(q1, y1)) * d;
+            }
+        }
+    } else {
+        float4 y0[R1], y1[R1];
+        FOR_UNROLL (short t = 0; t < R1; ++t) {
+            const int r1 = min((int) t, args.mv.ne11 - 1);
+            device const float * yp = (device const float *) (src1 + (uint64_t) r1 * args.mv.nb11) + ix * QK8_0 + il * NQ;
+            y0[t] = float4(yp[0], yp[1], yp[2], yp[3]);
+            y1[t] = float4(yp[4], yp[5], yp[6], yp[7]);
+        }
+        FOR_UNROLL (short j = 0; j < I_PER_TG; ++j) {
+            const int i0 = min(i0_base + (int) j, args.n_embd - 1);
+            const int r = i0 + (int) h * args.n_embd;
+            device const block_q8_0 * bp = (device const block_q8_0 *) (src0 + (uint64_t) r * args.mv.nb01) + ix;
+            const float d = (float) bp->d;
+            float4 q0, q1;
+            if constexpr (VEC) {
+                helper_mv_load_q8_8_as_f4(bp->qs + il * NQ, q0, q1);
+            } else {
+                device const int8_t * qs = bp->qs + il * NQ;
+                q0 = float4(qs[0], qs[1], qs[2], qs[3]);
+                q1 = float4(qs[4], qs[5], qs[6], qs[7]);
+            }
+            FOR_UNROLL (short t = 0; t < R1; ++t) {
+                sumf[j][t] = (dot(q0, y0[t]) + dot(q1, y1[t])) * d;
+            }
+        }
+    }
+
+    threadgroup float * sh = (threadgroup float *) shmem;
+    FOR_UNROLL (short j = 0; j < I_PER_TG; ++j) {
+        FOR_UNROLL (short t = 0; t < R1; ++t) {
+            const float g = simd_sum(sumf[j][t]);
+            if (tiisg == 0) {
+                sh[(j * R1 + t) * 4 + h] = g;
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = sgitg * 32 + tiisg; idx < I_PER_TG * R1; idx += 128) {
+        const int j = idx / R1;
+        const int t = idx % R1;
+        const int i0 = i0_base + j;
+        if (i0 < args.n_embd && t < args.mv.ne11) {
+            device const char * xb = x + (uint64_t) i0 * args.nb_x0 + (uint64_t) t * args.nb_x2;
+            float res = 0.0f;
+            FOR_UNROLL (short hh = 0; hh < 4; ++hh) {
+                const float g  = 1.0f / (1.0f + exp(-sh[idx * 4 + hh]));
+                const float xv = *(device const float *) (xb + (uint64_t) hh * args.nb_x1);
+                res = fma(xv, g, res);
+            }
+            *(device float *) (dst + (uint64_t) i0 * args.nb_d0 + (uint64_t) t * args.nb_d1) = args.hc_scale * res;
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mv_q8_0_f32_hc_pre_splith<2, 2, false, false>) kernel_mul_mv_q8_0_hc_pre_splith_t;
+template [[host_name("kernel_mul_mv_q8_0_f32_hc_pre_splith_t2")]] kernel kernel_mul_mv_q8_0_hc_pre_splith_t kernel_mul_mv_q8_0_f32_hc_pre_splith<2, 2, false, false>;
+template [[host_name("kernel_mul_mv_q8_0_f32_hc_pre_splith_t3")]] kernel kernel_mul_mv_q8_0_hc_pre_splith_t kernel_mul_mv_q8_0_f32_hc_pre_splith<2, 3, false, false>;
+template [[host_name("kernel_mul_mv_q8_0_f32_hc_pre_splith_t4")]] kernel kernel_mul_mv_q8_0_hc_pre_splith_t kernel_mul_mv_q8_0_f32_hc_pre_splith<2, 4, true, true>;
+
 // mat-vec kernel processing in chunks of float4
 // chpb - chunks per quantization block
 template<short r1ptg, typename q_t, short chpb, void (*deq_t4)(device const q_t *, short, thread float4 &) >
