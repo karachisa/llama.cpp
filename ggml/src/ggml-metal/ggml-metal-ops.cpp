@@ -4404,7 +4404,18 @@ static int ggml_metal_op_mul_mat_scale_silu(ggml_metal_op_t ctx, int idx) {
         ggml_metal_op_mul_mat_use_mma(op) &&
         ggml_metal_mul_mv_mma_rt(op) == 1;
 
-    if (!can_nq32_ck && !use_pp1 && !use_mt && !use_mma) {
+    const bool can_mma_ck =
+        props_dev->has_simdgroup_mm &&
+        ne11 >= 4 && ne11 <= 8 &&
+        not_transposed &&
+        src0_aligned_2b && src1_aligned_16b &&
+        ne00 >= 2048 && ne00 % 32 == 0 &&
+        ne01 <= 512 &&
+        op->src[1]->ne[2] <= INT16_MAX &&
+        (op->src[1]->ne[2] / op->src[0]->ne[2]) <= INT16_MAX &&
+        (op->src[1]->ne[3] / op->src[0]->ne[3]) <= INT16_MAX;
+
+    if (!can_nq32_ck && !can_mma_ck && !use_pp1 && !use_mt && !use_mma) {
         return 0;
     }
 
@@ -4430,13 +4441,6 @@ static int ggml_metal_op_mul_mat_scale_silu(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
-
-    const bool can_mma_ck = use_mma &&
-        ne11 >= 5 && ne11 <= 8 &&
-        not_transposed &&
-        src0_aligned_2b && src1_aligned_16b &&
-        ne00 >= 2048 && ne00 % 32 == 0 &&
-        ne01 <= 512;
 
     ggml_metal_pipeline_with_params pipeline = {};
     bool dispatch_mma    = false;
