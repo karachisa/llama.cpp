@@ -1326,6 +1326,16 @@ void llama_context::synchronize() {
     t_compute_start_us = 0;
 }
 
+void llama_context::sched_sync_async_backend() {
+    if (last_async_sched != nullptr) {
+        ggml_backend_sched_synchronize(last_async_sched);
+    } else if (sched_async_pending && sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    sched_async_pending = false;
+    last_async_sched    = nullptr;
+}
+
 const llama_model & llama_context::get_model() const {
     return model;
 }
@@ -2304,6 +2314,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ggml_backend_sched_t active_sched = sched.get();
 
     if (use_verify_cache) {
+        bool did_evict = false;
         if (vslot_evict) {
             vslot_idx = 0;
             for (size_t i = 1; i < verify_graph_cache.size(); ++i) {
@@ -2311,9 +2322,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     vslot_idx = i;
                 }
             }
-            if (verify_graph_cache[vslot_idx].active) {
-                n_verify_graph_cache_evictions++;
-            }
+            did_evict = verify_graph_cache[vslot_idx].active;
         }
 
         auto & slot = verify_graph_cache[vslot_idx];
@@ -2322,7 +2331,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // Wait for any async work on a different scheduler sharing ggml_gallocr_buf_pool.
         if (last_async_sched != nullptr && last_async_sched != active_sched) {
-            synchronize();
+            sched_sync_async_backend();
         }
 
         const uint64_t tick = ++verify_graph_cache_tick;
@@ -2389,6 +2398,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             slot.active    = true;
             slot.last_used = tick;
             n_verify_graph_cache_misses++;
+            if (did_evict) {
+                n_verify_graph_cache_evictions++;
+            }
         }
     } else {
         res = get_gf_res_prev();
@@ -2396,7 +2408,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // Wait for any async work on a cached child scheduler sharing ggml_gallocr_buf_pool.
         if (last_async_sched != nullptr && last_async_sched != active_sched) {
-            synchronize();
+            sched_sync_async_backend();
         }
 
         // the new graph parameters
@@ -4121,7 +4133,7 @@ void llama_context::mtp_unroll_cache_clear() {
     if (last_async_sched != nullptr && last_async_sched != sched.get()) {
         for (const auto & slot : mtp_unroll_cache) {
             if (slot.sched.get() == last_async_sched) {
-                synchronize();
+                sched_sync_async_backend();
                 break;
             }
         }
@@ -4131,6 +4143,7 @@ void llama_context::mtp_unroll_cache_clear() {
 
 bool llama_context::verify_graph_cache_eligible(const llama_ubatch & ubatch, llm_graph_type gtype) const {
     return gtype != LLM_GRAPH_TYPE_ENCODER &&
+           cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
            !graph_reuse_disable &&
            !verify_graph_cache_disable &&
            !sched_params_cur.parallel &&
@@ -4149,7 +4162,7 @@ void llama_context::verify_graph_cache_clear() {
     if (last_async_sched != nullptr && last_async_sched != sched.get()) {
         for (const auto & slot : verify_graph_cache) {
             if (slot.sched.get() == last_async_sched) {
-                synchronize();
+                sched_sync_async_backend();
                 break;
             }
         }

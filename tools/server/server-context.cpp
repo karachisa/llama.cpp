@@ -607,6 +607,43 @@ struct server_slot {
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
 
+    void clear_spec_adapt_state() {
+        spec_prev_drafted    = 0;
+        spec_prev_accepted   = 0;
+        spec_full_hit_streak = 0;
+    }
+
+    void record_spec_verify_round(size_t n_draft, size_t n_accepted) {
+        spec_verify_rounds += 1;
+        const size_t n_pos_cap = std::max<size_t>(
+                (size_t) std::max<int32_t>(0, common_speculative_n_max(spec)),
+                n_draft);
+        if (spec_proposed_per_pos.size() < n_pos_cap) {
+            spec_proposed_per_pos.resize(n_pos_cap, 0);
+            spec_accepted_exact_per_pos.resize(n_pos_cap, 0);
+        }
+        for (size_t i = 0; i < n_draft; ++i) {
+            spec_proposed_per_pos[i] += 1;
+            if (i < n_accepted) {
+                spec_accepted_exact_per_pos[i] += 1;
+            }
+        }
+        if (n_draft >= 4 && n_accepted >= 3) {
+            spec_prev_full_before_pos3 += 1;
+            if (n_accepted >= 4) {
+                spec_pos3_acc_given_prev_full += 1;
+            }
+        }
+
+        spec_prev_drafted  = n_draft;
+        spec_prev_accepted = n_accepted;
+        if (n_accepted == n_draft && n_draft >= 3) {
+            spec_full_hit_streak += 1;
+        } else {
+            spec_full_hit_streak = 0;
+        }
+    }
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
@@ -5369,6 +5406,7 @@ private:
             victim->spec_ckpt.clear();
             victim->spec_ckpt_state.clear();
             victim->spec_is_replay = false;
+            victim->clear_spec_adapt_state();
         }
 
         if (victim->state != SLOT_STATE_PREEMPTED) {
@@ -5620,6 +5658,9 @@ private:
             if (slot.can_speculate() && !slot.spec_draft.empty()) {
                 return; // sample using speculative decoding
             }
+            if (slot.can_speculate()) {
+                slot.clear_spec_adapt_state();
+            }
 
             // shifted according to the current sub-batch
             const int tok_idx = slot.i_batch - off;
@@ -5725,6 +5766,10 @@ private:
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
 
+                        if (!slot.spec_is_replay) {
+                            slot.record_spec_verify_round(n_draft, accepted.size() - 1);
+                        }
+
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
@@ -5785,34 +5830,7 @@ private:
             }
 
             if (!was_replay) {
-                slot.spec_verify_rounds += 1;
-                const size_t n_pos_cap = std::max<size_t>(
-                        (size_t) std::max<int32_t>(0, common_speculative_n_max(spec.get())),
-                        n_draft);
-                if (slot.spec_proposed_per_pos.size() < n_pos_cap) {
-                    slot.spec_proposed_per_pos.resize(n_pos_cap, 0);
-                    slot.spec_accepted_exact_per_pos.resize(n_pos_cap, 0);
-                }
-                for (size_t i = 0; i < n_draft; ++i) {
-                    slot.spec_proposed_per_pos[i] += 1;
-                    if (i < n_accepted) {
-                        slot.spec_accepted_exact_per_pos[i] += 1;
-                    }
-                }
-                if (n_draft >= 4 && n_accepted >= 3) {
-                    slot.spec_prev_full_before_pos3 += 1;
-                    if (n_accepted >= 4) {
-                        slot.spec_pos3_acc_given_prev_full += 1;
-                    }
-                }
-
-                slot.spec_prev_drafted  = n_draft;
-                slot.spec_prev_accepted = n_accepted;
-                if (n_accepted == n_draft && n_draft >= 3) {
-                    slot.spec_full_hit_streak += 1;
-                } else {
-                    slot.spec_full_hit_streak = 0;
-                }
+                slot.record_spec_verify_round(n_draft, n_accepted);
             }
 
             // add accepted tokens to the prompt

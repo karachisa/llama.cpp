@@ -323,9 +323,8 @@ struct mock_graph_context : public llm_graph_context {
         const int64_t n_vocab = model.vocab.n_tokens();
         ggml_tensor * logits = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur_sum, 1, 0), 1, 1),
                 ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab, std::max<int64_t>(1, n_outputs)));
-        // Add a deterministic offset depending on n_tokens and n_outputs to catch wrong cache keys.
-        logits = ggml_scale(ctx0, logits, 1.0f);
-        logits = ggml_add(ctx0, logits, ggml_scale(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur_sum, 1, 0), 1, 1), 0.0f));
+        // Add a deterministic non-zero offset depending on n_tokens and n_outputs to catch wrong cache keys.
+        logits = ggml_scale_bias(ctx0, logits, 1.0f, (float) (n_tokens * 100 + n_outputs));
         ggml_set_output(logits);
         ggml_backend_sched_set_tensor_backend(params.sched, logits, params.backend_cpu);
         res->t_logits = logits;
@@ -1248,7 +1247,8 @@ int main() {
                 check(model.non_unroll_builds == builds_b + 1, "vcache_lru_rebuild_4");
             }
 
-            // 5e. Async cross-scheduler switching on main sched / T=4 / T=5 / Draft child scheduler.
+            // 5e. MTP draft context is excluded from verify_graph_cache, while async cross-scheduler
+            // switching between main sched and mtp_unroll_cache remains exact.
             {
                 check(reset_synthetic_h_rows(*ctx_src), "vcache_xsched_reset_h_rows");
                 std::vector<llama_token> toks_ref, toks_after;
@@ -1258,13 +1258,14 @@ int main() {
                 const int32_t dft_hits_b = ctx_dft->get_mtp_unroll_cache_hits();
                 check(run_async_decode_no_output(*ctx_dft, 0, (llama_pos) prior, 4), "vcache_xsched_async_t4");
                 check(run_async_decode_no_output(*ctx_dft, 0, (llama_pos) prior, 5), "vcache_xsched_async_t5");
-                // T=10 bypasses verify_graph_cache and uses main sched.
                 check(run_async_decode_no_output(*ctx_dft, 0, (llama_pos) prior, 10), "vcache_xsched_async_t10");
                 check(run_async_decode_no_output(*ctx_dft, 0, (llama_pos) prior, 4), "vcache_xsched_async_t4_repeat");
                 check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 20, toks_after), "vcache_xsched_unroll");
                 check(toks_after == ref_outputs[0], "vcache_xsched_unroll_exact");
                 check(ctx_dft->get_mtp_unroll_cache_hits() == dft_hits_b + 1, "vcache_xsched_unroll_hit");
-                check(ctx_dft->get_verify_graph_cache_hits() >= 1, "vcache_xsched_verify_hit");
+                check(ctx_dft->get_verify_graph_cache_size() == 0, "vcache_xsched_dft_no_verify_cache");
+                check(ctx_dft->get_verify_graph_cache_hits() == 0, "vcache_xsched_dft_verify_hits_0");
+                check(ctx_dft->get_verify_graph_cache_misses() == 0, "vcache_xsched_dft_verify_misses_0");
             }
 
             // 5f. 16 MiB growing graph on main sched (T=10) triggers pool->gen++ invalidation.
@@ -1313,6 +1314,52 @@ int main() {
                 ctx_src->set_embeddings(false);
                 check(ctx_src->get_verify_graph_cache_hits() == hits_b, "vcache_embd_bypass_hits");
                 check(ctx_src->get_verify_graph_cache_misses() == misses_b, "vcache_embd_bypass_misses");
+            }
+
+            // 5h. Multi-ubatch decode() and pipelined async cross-scheduler switches must not flush perf counters early.
+            {
+                llama_context_params p_multi = llama_context_default_params();
+                p_multi.n_ctx           = 256;
+                p_multi.n_batch         = 64;
+                p_multi.n_ubatch        = 9;
+                p_multi.n_seq_max       = 2;
+                p_multi.kv_unified      = true;
+                p_multi.no_perf         = false;
+                p_multi.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                p_multi.offload_kqv     = !model.devices.empty();
+                p_multi.op_offload      = !model.devices.empty();
+                std::unique_ptr<llama_context> ctx_multi = std::make_unique<llama_context>(model, p_multi);
+                ctx_multi->perf_reset();
+
+                // Single decode(n_tokens=12, n_ubatch=9): ubatch 0 (9) runs on main sched, ubatch 1 (3) on verify_graph_cache.
+                check(run_async_decode_no_output(*ctx_multi, 0, 0, 12), "vcache_multi_ubatch_decode_ok");
+                check(ctx_multi->get_verify_graph_cache_size() == 1, "vcache_multi_ubatch_used_vcache");
+                check(ctx_multi->get_verify_graph_cache_misses() == 1, "vcache_multi_ubatch_vcache_miss_1");
+                // perf_get_data() clamps n_p_eval with std::max(1, n_p_eval), so 1 + t_p_eval_ms == 0 proves no early flush.
+                const auto p_mid = ctx_multi->perf_get_data();
+                check(p_mid.n_p_eval == 1, "vcache_multi_ubatch_no_early_n_p_eval");
+                check(p_mid.t_p_eval_ms == 0.0, "vcache_multi_ubatch_no_early_t_p_eval");
+
+                ctx_multi->synchronize();
+                const auto p_end = ctx_multi->perf_get_data();
+                check(p_end.n_p_eval == 12, "vcache_multi_ubatch_full_n_p_eval_12");
+                check(p_end.t_p_eval_ms > 0.0, "vcache_multi_ubatch_positive_t_p_eval");
+
+                // Pipelined async decode(3) on verify_graph_cache -> decode(9) on main sched (with pool growth clearing vcache).
+                ctx_multi->perf_reset();
+                check(run_async_decode_no_output(*ctx_multi, 0, 0, 3), "vcache_pipe_t3_ok");
+                model.large_scratch = true;
+                check(run_async_decode_no_output(*ctx_multi, 0, 3, 9), "vcache_pipe_t9_grow_ok");
+                model.large_scratch = false;
+                const auto p_pipe_mid = ctx_multi->perf_get_data();
+                check(p_pipe_mid.n_p_eval == 1, "vcache_pipe_no_early_n_p_eval");
+                check(p_pipe_mid.t_p_eval_ms == 0.0, "vcache_pipe_no_early_t_p_eval");
+
+                ctx_multi->synchronize();
+                const auto p_pipe_end = ctx_multi->perf_get_data();
+                check(p_pipe_end.n_p_eval == 12, "vcache_pipe_full_n_p_eval_12");
+                check(p_pipe_end.t_p_eval_ms > 0.0, "vcache_pipe_positive_t_p_eval");
+                ctx_multi.reset();
             }
 
             ctx_dft.reset();
