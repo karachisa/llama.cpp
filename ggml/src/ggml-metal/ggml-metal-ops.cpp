@@ -6092,7 +6092,7 @@ static int ggml_metal_op_mul_mat_id_moe_dn(ggml_metal_op_t ctx, int idx) {
         /*.nbw2  =*/ weights->nb[2],
         /*.nb_d1 =*/ dst->nb[1],
         /*.ne0   =*/ (int32_t) dst->ne[0],
-        /*._pad  =*/ 0,
+        /*.ne02  =*/ (int32_t) w_down->ne[2],
     };
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);

@@ -785,7 +785,7 @@ typedef struct {
     uint64_t nbw2;
     uint64_t nb_d1;
     int32_t  ne0;
-    int32_t  _pad;
+    int32_t  ne02;
 } ggml_metal_kargs_mul_mv_id_moe_dn;
 
 // NORM

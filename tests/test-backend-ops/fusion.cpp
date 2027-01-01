@@ -5210,6 +5210,7 @@ struct test_moe_down_reduce : public test_case {
         W_OFFSET_4B,           // [1, 8, T] weights view at +4B offset
         INTERLEAVED_VIEWS,     // VIEWs interleaved with ADDs
         SENTINEL_ID_M1,        // some expert ids == -1 (skipped slot -> 0 contribution)
+        EXTREME_WEIGHT_CANCEL, // huge routing weight (1e37f) + small/cancelling acts (tests per-expert multiply order)
         EXACT_BOUNDS_16K,      // w_down flush against 16 KiB page boundary, forces last expert
         NEG_MULTI_USE_DOWN,    // extra consumer on down -> must reject fusion
         NEG_DOWN_OUTPUT,       // down marked OUTPUT -> must reject fusion
@@ -5414,6 +5415,68 @@ struct test_moe_down_reduce : public test_case {
                 const int32_t last_exp = n_mats - 1;
                 ggml_backend_tensor_set(ids_t, &last_exp, 0, sizeof(last_exp));
             }
+        } else if (var == EXTREME_WEIGHT_CANCEL) {
+            ggml_tensor * a_t   = ggml_get_tensor(ctx, "down_exps");
+            ggml_tensor * act_t = ggml_get_tensor(ctx, "act");
+            ggml_tensor * ids_t = ggml_get_tensor(ctx, "ids");
+            ggml_tensor * w_t   = ggml_get_tensor(ctx, "weights");
+            GGML_ASSERT(a_t && act_t && ids_t && w_t);
+
+            // Build uniform +64.0f weights per element so we * dh[0] = 6.4e38f > FLT_MAX.
+            constexpr size_t k_qk_k = 256;
+            std::vector<uint8_t> a_buf(ggml_nbytes(a_t), 0);
+            const ggml_fp16_t d64 = ggml_fp32_to_fp16(64.0f);
+            const size_t blk_sz = ggml_type_size(type);
+            const size_t n_blks = a_buf.size() / blk_sz;
+            for (size_t bi = 0; bi < n_blks; ++bi) {
+                uint8_t * b = a_buf.data() + bi * blk_sz;
+                if (type == GGML_TYPE_Q6_K) {
+                    // ql=0x11, qh=0xAA -> every quant = 33 -> (33 - 32) = +1; scales = 1; d = 64.0f.
+                    std::memset(b, 0x11, k_qk_k / 2);
+                    std::memset(b + k_qk_k / 2, 0xAA, k_qk_k / 4);
+                    std::memset(b + k_qk_k / 2 + k_qk_k / 4, 1, k_qk_k / 16);
+                    std::memcpy(b + k_qk_k / 2 + k_qk_k / 4 + k_qk_k / 16, &d64, sizeof(d64));
+                } else if (type == GGML_TYPE_Q5_K) {
+                    // d = 64.0f, dmin = 0, scales = {1,1,1,1, 0,0,0,0, 1,1,1,1}, qh = 0, qs = 0x11 -> +64.0f.
+                    const ggml_fp16_t d0 = ggml_fp32_to_fp16(0.0f);
+                    std::memcpy(b, &d64, sizeof(d64));
+                    std::memcpy(b + 2, &d0, sizeof(d0));
+                    const uint8_t sc[12] = { 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1 };
+                    std::memcpy(b + 4, sc, sizeof(sc));
+                    std::memset(b + 16, 0x00, k_qk_k / 8);
+                    std::memset(b + 16 + k_qk_k / 8, 0x11, k_qk_k / 2);
+                }
+            }
+            ggml_backend_tensor_set(a_t, a_buf.data(), 0, a_buf.size());
+
+            // Even tokens: small positive activation (finite product ~1e12).
+            // Odd tokens: strong cancellation across K blocks and simdgroup lanes (-> 0.0f).
+            const int64_t n_used = 8;
+            std::vector<float> act_h(ggml_nelements(act_t), 0.0f);
+            for (int64_t t = 0; t < n; ++t) {
+                for (int64_t e = 0; e < n_used; ++e) {
+                    float * row = act_h.data() + (t * n_used + e) * k;
+                    for (int64_t i = 0; i < k; ++i) {
+                        if ((t & 1) == 0) {
+                            row[i] = 1.0e-30f;
+                        } else {
+                            row[i] = (i < k / 2) ? 1.0e-30f : -1.0e-30f;
+                        }
+                    }
+                }
+            }
+            ggml_backend_tensor_set(act_t, act_h.data(), 0, ggml_nbytes(act_t));
+
+            std::vector<int32_t> ids_h(ids_t->ne[0] * ids_t->ne[1], 0);
+            for (int64_t t = 0; t < ids_t->ne[1]; ++t) {
+                for (int64_t c = 0; c < n_used; ++c) {
+                    ids_h[t * ids_t->ne[0] + c] = (int32_t) ((t + c) % n_mats);
+                }
+            }
+            ggml_backend_tensor_set(ids_t, ids_h.data(), 0, ggml_nbytes(ids_t));
+
+            std::vector<float> w_h(ggml_nelements(w_t), 1.0e37f);
+            ggml_backend_tensor_set(w_t, w_h.data(), 0, ggml_nbytes(w_t));
         }
     }
 };
@@ -7709,6 +7772,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::INTERLEAVED_VIEWS));
         test_cases.emplace_back(new test_moe_down_reduce(qt, 8,  512,  512, 4, false, MD::STD));
         test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::SENTINEL_ID_M1));
+        // Extreme finite routing weights (1e37f) with small / strongly cancelling activations
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 64,   512, 4, false, MD::EXTREME_WEIGHT_CANCEL));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 64,   512, 8, false, MD::EXTREME_WEIGHT_CANCEL));
+        test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 64,  1024, 4, false, MD::EXTREME_WEIGHT_CANCEL));
         // Negative cases (must reject MOE_DOWN_REDUCE cleanly and match CPU)
         test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::NEG_MULTI_USE_DOWN));
         test_cases.emplace_back(new test_moe_down_reduce(qt, 16, 512,  512, 4, false, MD::NEG_DOWN_OUTPUT));

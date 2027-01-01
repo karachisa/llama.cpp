@@ -3019,6 +3019,30 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_pair_q8_0
     return res;
 }
 
+static bool ggml_metal_mul_mv_t_t_4_aligned(const ggml_tensor * src0, const ggml_tensor * src1) {
+    const size_t t0_sz = ggml_type_size(src0->type);
+    const size_t t1_sz = ggml_type_size(src1->type);
+    const size_t a0    = 4 * t0_sz;
+    const size_t a1    = 4 * t1_sz;
+
+    const bool src0_ok =
+        src0->data != nullptr &&
+        src0->nb[0] == t0_sz &&
+        (((uintptr_t) src0->data) % a0) == 0 &&
+        (src0->ne[1] <= 1 || (src0->nb[1] % a0) == 0) &&
+        (src0->ne[2] <= 1 || (src0->nb[2] % a0) == 0) &&
+        (src0->ne[3] <= 1 || (src0->nb[3] % a0) == 0);
+    const bool src1_ok =
+        src1->data != nullptr &&
+        src1->nb[0] == t1_sz &&
+        (((uintptr_t) src1->data) % a1) == 0 &&
+        (src1->ne[1] <= 1 || (src1->nb[1] % a1) == 0) &&
+        (src1->ne[2] <= 1 || (src1->nb[2] % a1) == 0) &&
+        (src1->ne[3] <= 1 || (src1->nb[3] % a1) == 0);
+
+    return src0_ok && src1_ok;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -3057,7 +3081,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nr0 = 2;
                     nr1 = 1;
                     smem = 32*sizeof(float)*nr0;
-                    if (ne00 % 4 == 0) {
+                    if (ne00 % 4 == 0 && ggml_metal_mul_mv_t_t_4_aligned(op->src[0], op->src[1])) {
                         suffix = "_4";
                         suffix_id = 2;
                     }
@@ -3434,7 +3458,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = 2;
                 nr1 = 1;
                 smem = 32*sizeof(float)*nr0;
-                if (ne00 % 4 == 0) {
+                if (ne00 % 4 == 0 && ggml_metal_mul_mv_t_t_4_aligned(op->src[0], op->src[1])) {
                     suffix = "_4";
                     suffix_id = 1;
                 }

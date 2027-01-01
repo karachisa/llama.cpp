@@ -926,13 +926,24 @@ kernel void kernel_topk_moe_f32(
         max_val = simd_max(max_val);
 
         float sum_val = 0.0f;
-        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
-            wt[i] = exp(wt[i] - max_val);
-            sum_val += wt[i];
+        if (max_val == INFINITY) {
+            FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+                wt[i] = (wt[i] == INFINITY) ? 1.0f : 0.0f;
+                sum_val += wt[i];
+            }
+        } else if (max_val == -INFINITY) {
+            FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+                wt[i] = 0.0f;
+            }
+        } else {
+            FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+                wt[i] = exp(wt[i] - max_val);
+                sum_val += wt[i];
+            }
         }
         sum_val = simd_sum(sum_val);
 
-        const float inv_sum = 1.0f / sum_val;
+        const float inv_sum = (sum_val > 0.0f) ? (1.0f / sum_val) : 0.0f;
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             wt[i] *= inv_sum;
         }
@@ -997,7 +1008,7 @@ kernel void kernel_topk_moe_f32(
     if (FC_topk_moe_with_norm) {
         wt_sum = simd_sum(wt_sum);
         wt_sum = max(wt_sum, args.clamp) + args.bias;
-        const float inv = 1.0f / wt_sum;
+        const float inv = (wt_sum > 0.0f) ? (1.0f / wt_sum) : 0.0f;
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             output_weights[i] *= inv;
         }
@@ -1080,14 +1091,26 @@ kernel void kernel_topk_moe_f32_256_8(
     max_val = simd_max(max_val);
 
     float sum_val = 0.0f;
-    FOR_UNROLL (int i = 0; i < 8; ++i) {
-        const float e = exp(wt[i] - max_val);
-        wt[i] = e;
-        sum_val += e;
+    if (max_val == INFINITY) {
+        FOR_UNROLL (int i = 0; i < 8; ++i) {
+            const float e = (wt[i] == INFINITY) ? 1.0f : 0.0f;
+            wt[i] = e;
+            sum_val += e;
+        }
+    } else if (max_val == -INFINITY) {
+        FOR_UNROLL (int i = 0; i < 8; ++i) {
+            wt[i] = 0.0f;
+        }
+    } else {
+        FOR_UNROLL (int i = 0; i < 8; ++i) {
+            const float e = exp(wt[i] - max_val);
+            wt[i] = e;
+            sum_val += e;
+        }
     }
     sum_val = simd_sum(sum_val);
 
-    const float inv_sum = 1.0f / sum_val;
+    const float inv_sum = (sum_val > 0.0f) ? (1.0f / sum_val) : 0.0f;
     FOR_UNROLL (int i = 0; i < 8; ++i) {
         wt[i] *= inv_sum;
     }
@@ -1128,7 +1151,7 @@ kernel void kernel_topk_moe_f32_256_8(
 
     wt_sum = simd_sum(wt_sum);
     wt_sum = max(wt_sum, args.clamp) + args.bias;
-    const float inv = 1.0f / wt_sum;
+    const float inv = (wt_sum > 0.0f) ? (1.0f / wt_sum) : 0.0f;
 
     if (lane < 8) {
         ids_row[lane]     = out_id;
