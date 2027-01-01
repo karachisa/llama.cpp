@@ -1999,15 +1999,18 @@ struct test_dsv4_hc_post_rms_norm_mul : public test_case {
     const bool    merged_post;
     const bool    swap_mul;
     const variant mode;
+    const int64_t w_ne1_cfg;  // 0 => derive from w_dims
+    const int64_t w_ne2_cfg;  // 0 => derive from w_dims
 
     std::vector<ggml_tensor *> verify;
 
     test_dsv4_hc_post_rms_norm_mul(
             int64_t n_embd, int64_t n_tokens, int w_dims = 2,
             variant mode = STD, bool merged_post = false, bool swap_mul = false,
-            int64_t n_hc = 4)
+            int64_t n_hc = 4, int64_t w_ne1_cfg = 0, int64_t w_ne2_cfg = 0)
         : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), w_dims(w_dims),
-          merged_post(merged_post), swap_mul(swap_mul), mode(mode) {}
+          merged_post(merged_post), swap_mul(swap_mul), mode(mode),
+          w_ne1_cfg(w_ne1_cfg), w_ne2_cfg(w_ne2_cfg) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -2016,7 +2019,14 @@ struct test_dsv4_hc_post_rms_norm_mul : public test_case {
 
     std::string vars() override {
         const int mode_i = (int) mode;
-        return VARS_TO_STR7(n_embd, n_hc, n_tokens, w_dims, merged_post, swap_mul, mode_i);
+        std::string s = VARS_TO_STR7(n_embd, n_hc, n_tokens, w_dims, merged_post, swap_mul, mode_i);
+        if (w_ne1_cfg > 0) {
+            s += "," + VAR_TO_STR(w_ne1_cfg);
+        }
+        if (w_ne2_cfg > 0) {
+            s += "," + VAR_TO_STR(w_ne2_cfg);
+        }
+        return s;
     }
 
     bool run_whole_graph() override { return true; }
@@ -2086,14 +2096,16 @@ struct test_dsv4_hc_post_rms_norm_mul : public test_case {
         ggml_set_name(raw_post, "raw_post");
 
         ggml_tensor * w_norm = nullptr;
+        const int64_t w_ne1 = w_ne1_cfg > 0 ? w_ne1_cfg : (w_dims == 1 ? 1 : n_hc);
+        const int64_t w_ne2 = w_ne2_cfg > 0 ? w_ne2_cfg : (w_dims == 3 ? n_tokens : 1);
         if (mode == NEG_MUL_PARTIAL_RES) {
             w_norm = w_alias;
-        } else if (w_dims == 1) {
-            w_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
-        } else if (w_dims == 3) {
-            w_norm = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+        } else if (w_ne2 > 1) {
+            w_norm = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, w_ne1, w_ne2);
+        } else if (w_ne1 > 1) {
+            w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, w_ne1);
         } else {
-            w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_hc);
+            w_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
         }
         ggml_set_name(w_norm, "w_norm");
 
@@ -4313,10 +4325,11 @@ struct test_mul_mat_add : public test_case {
     const mul_mat_add_mode mode;
     const ggml_type type_dst; // type of the mat-mul results
     const ggml_type type_res; // type of the residual
+    const size_t offset_b;    // optional byte offset on src1 view (e.g. +4B unaligned fallback)
 
     test_mul_mat_add(ggml_type type_a, int64_t m, int64_t n, int64_t k, mul_mat_add_mode mode = MUL_MAT_ADD_MM_RES,
-            ggml_type type_dst = GGML_TYPE_F32, ggml_type type_res = GGML_TYPE_F32)
-        : type_a(type_a), m(m), n(n), k(k), mode(mode), type_dst(type_dst), type_res(type_res) {
+            ggml_type type_dst = GGML_TYPE_F32, ggml_type type_res = GGML_TYPE_F32, size_t offset_b = 0)
+        : type_a(type_a), m(m), n(n), k(k), mode(mode), type_dst(type_dst), type_res(type_res), offset_b(offset_b) {
         GGML_ASSERT(mode != MUL_MAT_ADD_B_INPLACE || m == k);
     }
 
@@ -4327,6 +4340,9 @@ struct test_mul_mat_add : public test_case {
         }
         if (type_res != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_res);
+        }
+        if (offset_b != 0) {
+            s += "," + VAR_TO_STR(offset_b);
         }
         return s;
     }
@@ -4344,7 +4360,15 @@ struct test_mul_mat_add : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a   = ggml_new_tensor_2d(ctx, type_a,        k, m);
-        ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * b   = nullptr;
+        if (offset_b != 0) {
+            GGML_ASSERT(offset_b % sizeof(float) == 0);
+            ggml_tensor * b_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k * n + (int64_t) (offset_b / sizeof(float)));
+            ggml_set_name(b_base, "b_base");
+            b = ggml_view_2d(ctx, b_base, k, n, (size_t) k * sizeof(float), offset_b);
+        } else {
+            b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        }
         ggml_tensor * res = ggml_new_tensor_2d(ctx, type_res, m, mode == MUL_MAT_ADD_ROW ? 1 : n);
 
         ggml_set_compute_type(ctx, type_dst);
@@ -5498,10 +5522,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
         test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 3, V::EXT_HC_ADD));
         test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3, 3, V::EXT_HC_ADD, false, true));
-        // Smaller and boundary register-resident widths (n_embd_4 <= 1024)
-        for (int64_t n_embd : { 96, 384, 4096 }) {
+        // Prefill batch T=512, broadcast w_ne1=2, periodic T=6/w_ne2=3, and boundary widths D=132/4100
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 512, 2, V::EXT_HC_ADD));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 3,   2, V::EXT_HC_ADD, false, false, 4, 2, 1));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 6,   3, V::EXT_HC_ADD, false, false, 4, 4, 3));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(2048, 6,   3, V::EXT_HC_ADD, false, false, 4, 2, 3));
+        // Smaller and boundary register-resident widths (n_embd_4 <= 1024) and loop-fallback boundary (D=4100 -> n_embd_4=1025)
+        for (int64_t n_embd : { 96, 132, 384, 4096, 4100 }) {
             test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(n_embd, 3, 2, V::EXT_HC_ADD));
         }
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(4100, 1, 1, V::STD));
         // Large n_embd > 4096 exercising loop fallback (n_embd_4 > ntg.x)
         for (int64_t n_tokens : { 1, 3, 4 }) {
             test_cases.emplace_back(new test_dsv4_hc_post_rms_norm_mul(6144, n_tokens, 2, V::EXT_HC_ADD));
@@ -5821,7 +5851,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_add(type_a, 2048, n, 2048, MUL_MAT_ADD_B_INPLACE));
         }
     }
-    // Q8_0 MMA custom tiling (nsg=16,nt=1 and nsg=8,nt=4) with MUL_MAT_ADD fusion and odd rows
+    // Q8_0 MMA custom tiling (nsg=16,nt=1 u2, 2D K=4096/4128, and nsg=8,nt=4) with MUL_MAT_ADD fusion and odd rows
     for (int64_t n : {2, 3, 4, 8, 9}) {
         for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
             test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 2048, n,  512, mode));
@@ -5830,6 +5860,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 2049, n, 4096, mode));
         }
     }
+    for (int64_t n : {2, 3, 8}) {
+        for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 2048, n, 4128, mode));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 4096, 3, 1056, MUL_MAT_ADD_MM_RES));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 4096, 3, 2048, MUL_MAT_ADD_RES_INPLACE));
+    // Unaligned src1 (+4B) must reject MMA/ADD fusion and fall back cleanly
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 2048, 3, 4096, MUL_MAT_ADD_MM_RES, GGML_TYPE_F32, GGML_TYPE_F32, sizeof(float)));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 4096, 3, 2048, MUL_MAT_ADD_MM_RES, GGML_TYPE_F32, GGML_TYPE_F32, sizeof(float)));
     // fusable ops after a mat-vec: every kind, with full and broadcast operands
     for (int64_t n : {1, 3, 5}) {
         for (bool broadcast : {false, true}) {

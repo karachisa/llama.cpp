@@ -98,7 +98,7 @@ static bool ggml_metal_fusion_same_buffer(const ggml_tensor * a, const ggml_tens
     return ggml_metal_buffer_get_id(ca, a).metal == ggml_metal_buffer_get_id(cb, b).metal;
 }
 
-// true if the memory of two tensors overlaps in the same Metal buffer
+// true if the memory of two tensors overlaps in the same backend buffer
 static bool ggml_metal_fusion_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     if (!a || !b) {
         return false;
@@ -122,20 +122,13 @@ static bool ggml_metal_fusion_overlap(const ggml_tensor * a, const ggml_tensor *
     if (ba != bb) {
         return false;
     }
-    if (!a->data || !b->data || !ba->context) {
+    if (!a->data || !b->data) {
         return true;
     }
 
-    const ggml_metal_buffer_id bid_a = ggml_metal_buffer_get_id((ggml_metal_buffer_t) ba->context, a);
-    const ggml_metal_buffer_id bid_b = ggml_metal_buffer_get_id((ggml_metal_buffer_t) bb->context, b);
-
-    if (bid_a.metal == nullptr || bid_b.metal == nullptr) {
-        return true;
-    }
-    if (bid_a.metal != bid_b.metal) {
-        return false;
-    }
-
+    // Compare actual virtual address spans directly within the shared backend buffer so
+    // tensors spanning or landing in different overlapping MTLBuffer sub-windows cannot
+    // falsely appear disjoint.
     const size_t sa = a->view_src
         ? ggml_nbytes(a)
         : (ba->buft ? ggml_backend_buft_get_alloc_size(ba->buft, a) : ggml_nbytes(a));
@@ -143,9 +136,16 @@ static bool ggml_metal_fusion_overlap(const ggml_tensor * a, const ggml_tensor *
         ? ggml_nbytes(b)
         : (bb->buft ? ggml_backend_buft_get_alloc_size(bb->buft, b) : ggml_nbytes(b));
 
-    return bid_a.offs <= bid_b.offs
-        ? bid_b.offs - bid_a.offs < sa
-        : bid_a.offs - bid_b.offs < sb;
+    if (sa == 0 || sb == 0) {
+        return false;
+    }
+
+    const uintptr_t pa = (uintptr_t) a->data;
+    const uintptr_t pb = (uintptr_t) b->data;
+
+    return pa <= pb
+        ? pb - pa < sa
+        : pa - pb < sb;
 }
 
 // ---- pattern checks ------------------------------------------------------
