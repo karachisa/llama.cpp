@@ -166,6 +166,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_hc_pre_splith (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_mt    (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_mt_scale_silu     (ggml_metal_library_t lib, const struct ggml_tensor * op, bool write_scale);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_ck4               (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_ck4_gdn_ba        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_gdn_ba             (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_nq32_ck_scale_silu(ggml_metal_library_t lib, const struct ggml_tensor * op, bool write_scale);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);

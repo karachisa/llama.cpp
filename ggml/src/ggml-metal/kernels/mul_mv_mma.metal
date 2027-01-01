@@ -634,6 +634,180 @@ kernel void kernel_mul_mv_mma_q8_0_f32_nt1_rt1_u2(
     }
 }
 
+static inline float mul_mv_mma_log1p_f32(float x) {
+    const float y = x / (2.0f + x);
+    const float y2 = y * y;
+    float p = 1.0f / 13.0f;
+    p = p * y2 + 1.0f / 11.0f;
+    p = p * y2 + 1.0f / 9.0f;
+    p = p * y2 + 1.0f / 7.0f;
+    p = p * y2 + 1.0f / 5.0f;
+    p = p * y2 + 1.0f / 3.0f;
+    p = p * y2 + 1.0f;
+    const float s = 2.0f * y * p;
+    const float l = precise::log(1.0f + x);
+    const float r = select(l, s, (x >= -0.5f) & (x <= 1.0f));
+    return select(r, x, fabs(x) < 2.5e-38f);
+}
+
+// 2x-unrolled strided-K MMA for fused GDN ssm_ba (T = 6..8, NT = 1, RT = 1, NSG = 16).
+// Rows [0, half) write sigmoid to dst_beta; rows [half, ne01) write softplus(x+dt)*a to dst_gate.
+[[host_name("kernel_mul_mv_mma_q8_0_f32_nt1_u2_gdn_ba")]]
+kernel void kernel_mul_mv_mma_q8_0_f32_nt1_u2_gdn_ba(
+        constant ggml_metal_kargs_mul_mv_mma_gdn_ba & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * src_dt,
+        device const char * src_a,
+        device       char * dst_beta,
+        device       char * dst_gate,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    using Q = mul_mv_mma_q8_0;
+
+    const short NSG = FC_mul_mv_mma_nsg;
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<1, 1>(args.mv, tgpig, tiisg);
+
+    device const ushort * x = (device const ushort *) mul_mv_mma_src0_row(tile, args.mv, src0, 0) + Q::a_off(tile.fn);
+
+    device const float2 * y[2];
+    FOR_UNROLL (short e = 0; e < 2; ++e) {
+        y[e] = (device const float2 *) (mul_mv_mma_src1_row(tile, args.mv, src1, 0, e) + Q::b_off(tile.fm));
+    }
+
+    const int nb = FC_mul_mv_mma_ne00 / Q::qk;
+    constexpr short us_blk = sizeof(typename Q::block) / 2;
+
+    float acc[2] = { 0.0f, 0.0f };
+
+    int ib = (int) sgitg;
+    for (; ib + NSG < nb; ib += 2 * NSG) {
+        const int ib1 = ib + NSG;
+
+        device const ushort * qs0 = x + ib  * us_blk;
+        device const ushort * qs1 = x + ib1 * us_blk;
+        const typename Q::quants q0 = Q::prep(Q::load(qs0));
+        const float d0 = as_type<half>(*(qs0 - Q::a_off(tile.fn)));
+        const typename Q::quants q1 = Q::prep(Q::load(qs1));
+        const float d1 = as_type<half>(*(qs1 - Q::a_off(tile.fn)));
+
+        const float2 b0_00 = y[0][ib  * (Q::qk / 2)];
+        const float2 b0_01 = y[1][ib  * (Q::qk / 2)];
+        const float2 b1_00 = y[0][ib  * (Q::qk / 2) + Q::b1];
+        const float2 b1_01 = y[1][ib  * (Q::qk / 2) + Q::b1];
+        const float2 b0_10 = y[0][ib1 * (Q::qk / 2)];
+        const float2 b0_11 = y[1][ib1 * (Q::qk / 2)];
+        const float2 b1_10 = y[0][ib1 * (Q::qk / 2) + Q::b1];
+        const float2 b1_11 = y[1][ib1 * (Q::qk / 2) + Q::b1];
+
+        {
+            simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            FOR_UNROLL (short s = 0; s < 4; ++s) {
+                simdgroup_float8x8 mb;
+                const float2 v0 = Q::b1_step(s) ? b1_00 : b0_00;
+                const float2 v1 = Q::b1_step(s) ? b1_01 : b0_01;
+                mb.thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
+                mb.thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+
+                const half2 h = Q::frag(q0, s);
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+
+                simdgroup_multiply_accumulate(mp, ma, mb, mp);
+            }
+            acc[0] = fma(d0, mp.thread_elements()[0], acc[0]);
+            acc[1] = fma(d0, mp.thread_elements()[1], acc[1]);
+        }
+
+        {
+            simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            FOR_UNROLL (short s = 0; s < 4; ++s) {
+                simdgroup_float8x8 mb;
+                const float2 v0 = Q::b1_step(s) ? b1_10 : b0_10;
+                const float2 v1 = Q::b1_step(s) ? b1_11 : b0_11;
+                mb.thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
+                mb.thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+
+                const half2 h = Q::frag(q1, s);
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+
+                simdgroup_multiply_accumulate(mp, ma, mb, mp);
+            }
+            acc[0] = fma(d1, mp.thread_elements()[0], acc[0]);
+            acc[1] = fma(d1, mp.thread_elements()[1], acc[1]);
+        }
+    }
+
+    if (ib < nb) {
+        const float2 b00 = y[0][ib * (Q::qk / 2)];
+        const float2 b01 = y[1][ib * (Q::qk / 2)];
+        const float2 b10 = y[0][ib * (Q::qk / 2) + Q::b1];
+        const float2 b11 = y[1][ib * (Q::qk / 2) + Q::b1];
+
+        device const ushort * qs = x + ib * us_blk;
+        const typename Q::quants qc = Q::prep(Q::load(qs));
+        const float dc = as_type<half>(*(qs - Q::a_off(tile.fn)));
+
+        simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        FOR_UNROLL (short s = 0; s < 4; ++s) {
+            simdgroup_float8x8 mb;
+            const float2 v0 = Q::b1_step(s) ? b10 : b00;
+            const float2 v1 = Q::b1_step(s) ? b11 : b01;
+            mb.thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
+            mb.thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+
+            const half2 h = Q::frag(qc, s);
+            simdgroup_half8x8 ma;
+            ma.thread_elements()[0] = h.x;
+            ma.thread_elements()[1] = h.y;
+
+            simdgroup_multiply_accumulate(mp, ma, mb, mp);
+        }
+        acc[0] = fma(dc, mp.thread_elements()[0], acc[0]);
+        acc[1] = fma(dc, mp.thread_elements()[1], acc[1]);
+    }
+
+    constexpr short ROW_SLOTS = 64;
+    threadgroup float * red = (threadgroup float *) shmem;
+    const short slot0 = tile.fm * 8 + tile.fn;
+    red[sgitg * ROW_SLOTS + slot0 + 0] = acc[0];
+    red[sgitg * ROW_SLOTS + slot0 + 1] = acc[1];
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int half_m = args.mv.ne01 >> 1;
+    for (short idx = sgitg * 32 + tiisg; idx < ROW_SLOTS; idx += NSG * 32) {
+        float sum = 0.0f;
+        for (short sg = 0; sg < NSG; ++sg) {
+            sum += red[sg * ROW_SLOTS + idx];
+        }
+
+        const int r0 = tile.i01 + (idx >> 3);
+        const int r1 = tile.i11 + (idx & 7);
+
+        if (r0 < args.mv.ne01 && r1 < args.mv.ne11) {
+            const uint64_t flat_b = (uint64_t) tile.i1m * (uint64_t) args.mv.ne11 + (uint64_t) r1;
+            const uint64_t d2 = flat_b % (uint64_t) args.n_st;
+            const uint64_t d3 = flat_b / (uint64_t) args.n_st;
+            if (r0 < half_m) {
+                *(device float *) (dst_beta + d3 * args.nb_b3 + d2 * args.nb_b2 + (uint64_t) r0 * args.nb_b1) =
+                    1.0f / (1.0f + exp(-sum));
+            } else {
+                const int h = r0 - half_m;
+                const float v  = sum + ((device const float *) src_dt)[h];
+                const float sp = select(mul_mv_mma_log1p_f32(precise::exp(v)), v, v > 20.0f);
+                *(device float *) (dst_gate + d3 * args.nb_g2 + d2 * args.nb_g1 + (uint64_t) h * sizeof(float)) =
+                    sp * ((device const float *) src_a)[h];
+            }
+        }
+    }
+}
+
 // 2D Strided-K x Row-Split MMA for Q8_0 (RT = 1):
 // NSG simdgroups form RS = NSG / KS row groups of 8 * NT rows, each splitting K across KS strided SGs.
 // For NT = 2, KS = 8, NSG = 32 (4 row groups -> 64 rows/TG, 16 KiB shmem), 4096x2048 launches 32 balanced TGs.

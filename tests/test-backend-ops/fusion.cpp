@@ -2217,6 +2217,189 @@ struct test_dsv4_hc_post_rms_norm_mul : public test_case {
     }
 };
 
+// MUL_MAT(Q8_0, F32) -> half-row views -> {ADD(alpha, dt) + SOFTPLUS + MUL(a), SIGMOID(beta)}
+struct test_mul_mat_gdn_ba : public test_case {
+    enum variant {
+        STD = 0,
+        BETA_FIRST,           // DFS order: beta_sigmoid emitted before gate
+        SWAP_ADD_MUL,         // commutative ADD(dt, alpha) and MUL(a, sp)
+        EXT_CONSUMERS,        // gate and beta both consumed by downstream ops
+        LORA_ADD_ON_BA,       // LoRA ADD on ba -> must reject fusion & run standalone ck4
+        NEG_MULTI_USE_BA,     // extra consumer on ba -> must reject fusion
+        NEG_BA_OUTPUT,        // GGML_TENSOR_FLAG_OUTPUT on ba -> must reject fusion
+        NEG_ALIAS_GATE_BETA,  // dst_gate overlaps dst_beta (in-place view into same buffer)
+        NEG_ALIAS_GATE_DT,    // dst_gate aliases dt
+        NEG_UNALIGNED_SRC1,   // +4B misaligned src1 pointer
+        NEG_NON1D_DT,         // 2D dt (ggml_nrows(dt) != 1) -> must reject fusion
+        NEG_BAD_VIEW_OFFS,    // alpha view offset != half_m * 4
+    };
+
+    const int64_t ne00;
+    const int64_t ne01;
+    const int64_t n_st;
+    const int64_t n_seqs;
+    const int64_t ne12;
+    const int64_t ne13;
+    const variant mode;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_mul_mat_gdn_ba(
+            int64_t ne00, int64_t ne01, int64_t n_st, int64_t n_seqs = 1,
+            variant mode = STD, int64_t ne12 = 1, int64_t ne13 = 1)
+        : ne00(ne00), ne01(ne01), n_st(n_st), n_seqs(n_seqs), ne12(ne12), ne13(ne13), mode(mode) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_GDN_BA";
+    }
+
+    std::string vars() override {
+        const int mode_i = (int) mode;
+        return VARS_TO_STR7(ne00, ne01, n_st, n_seqs, ne12, ne13, mode_i);
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        const int64_t half_m = ne01 / 2;
+        const int64_t ne11   = (ne12 > 1 || ne13 > 1) ? ((ne12 > 1 && ne13 > 1) ? 1 : n_st) : n_st * n_seqs;
+        const int64_t g_ne1  = (ne12 > 1 && ne13 > 1) ? ne12 : n_st;
+        const int64_t g_ne2  = (ne12 > 1 && ne13 > 1) ? ne13 : ((ne12 > 1) ? ne12 : ((ne13 > 1) ? ne13 : n_seqs));
+
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, ne00, ne01, 1, 1);
+        ggml_set_name(w, "ssm_ba");
+
+        ggml_tensor * x = nullptr;
+        if (mode == NEG_UNALIGNED_SRC1) {
+            ggml_tensor * x_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne00 * ne11 * ne12 * ne13 + 4);
+            ggml_set_name(x_base, "x_base");
+            x = ggml_view_4d(ctx, x_base, ne00, ne11, ne12, ne13,
+                    (size_t) ne00 * sizeof(float),
+                    (size_t) ne00 * ne11 * sizeof(float),
+                    (size_t) ne00 * ne11 * ne12 * sizeof(float),
+                    sizeof(float));
+            if (gf) {
+                ggml_build_forward_expand(gf, x);
+            }
+        } else {
+            x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne00, ne11, ne12, ne13);
+        }
+        ggml_set_name(x, "x");
+
+        ggml_tensor * dt = nullptr;
+        if (mode == NEG_NON1D_DT) {
+            dt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, half_m, n_st);
+        } else {
+            dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, half_m);
+        }
+        ggml_set_name(dt, "ssm_dt");
+
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, half_m);
+        ggml_set_name(a, "ssm_a");
+
+        ggml_tensor * ba = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(ba, "ba");
+        if (mode == NEG_BA_OUTPUT) {
+            ggml_set_output(ba);
+        }
+
+        ggml_tensor * ba_use = ba;
+        if (mode == LORA_ADD_ON_BA) {
+            ggml_tensor * lora = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne01, ne11, ne12, ne13);
+            ggml_set_name(lora, "lora_ba");
+            ba_use = ggml_add(ctx, ba, lora);
+            ggml_set_name(ba_use, "ba_lora");
+        }
+
+        size_t nb_t = ba_use->nb[1];
+        size_t nb_s = ba_use->nb[1] * (size_t) g_ne1;
+        if (ne13 == 1 && ne12 > 1) {
+            nb_t = ba_use->nb[1];
+            nb_s = ba_use->nb[2];
+        } else if (ne12 == 1 && ne13 > 1) {
+            nb_t = ba_use->nb[1];
+            nb_s = ba_use->nb[3];
+        } else if (ne11 == 1 && ne12 > 1 && ne13 > 1) {
+            nb_t = ba_use->nb[2];
+            nb_s = ba_use->nb[3];
+        }
+
+        const size_t alpha_off = (mode == NEG_BAD_VIEW_OFFS && half_m >= 2)
+            ? (size_t) (half_m - 1) * sizeof(float)
+            : (size_t) half_m * sizeof(float);
+
+        ggml_tensor * beta_v  = ggml_view_4d(ctx, ba_use, 1, half_m, g_ne1, g_ne2, sizeof(float), nb_t, nb_s, 0);
+        ggml_tensor * alpha_v = ggml_view_3d(ctx, ba_use, half_m, g_ne1, g_ne2, nb_t, nb_s, alpha_off);
+        ggml_set_name(beta_v, "beta_v");
+        ggml_set_name(alpha_v, "alpha_v");
+
+        ggml_tensor * add = (mode == SWAP_ADD_MUL)
+            ? ggml_add(ctx, dt, alpha_v)
+            : ggml_add(ctx, alpha_v, dt);
+        ggml_tensor * sp = ggml_softplus(ctx, add);
+        ggml_tensor * gate = nullptr;
+        if (mode == NEG_ALIAS_GATE_DT) {
+            gate = ggml_mul_inplace(ctx, dt, sp);
+        } else if (mode == SWAP_ADD_MUL) {
+            gate = ggml_mul(ctx, a, sp);
+        } else {
+            gate = ggml_mul(ctx, sp, a);
+        }
+        ggml_set_name(gate, "gate");
+
+        ggml_tensor * beta = (mode == NEG_ALIAS_GATE_BETA)
+            ? ggml_sigmoid_inplace(ctx, beta_v)
+            : ggml_sigmoid(ctx, beta_v);
+        ggml_set_name(beta, "beta");
+
+        if (mode == BETA_FIRST) {
+            if (gf) {
+                ggml_build_forward_expand(gf, beta);
+                ggml_build_forward_expand(gf, gate);
+            }
+        } else {
+            if (gf) {
+                ggml_build_forward_expand(gf, gate);
+                ggml_build_forward_expand(gf, beta);
+            }
+        }
+
+        if (mode == NEG_MULTI_USE_BA) {
+            ggml_tensor * ba_extra = ggml_scale(ctx, ba, 0.5f);
+            ggml_set_name(ba_extra, "ba_extra");
+            ggml_set_output(ba_extra);
+            verify.push_back(ba_extra);
+        }
+
+        ggml_set_output(gate);
+        ggml_set_output(beta);
+        verify.push_back(gate);
+        verify.push_back(beta);
+
+        if (mode == EXT_CONSUMERS) {
+            ggml_tensor * g4 = ggml_reshape_4d(ctx, gate, 1, half_m, g_ne1, g_ne2);
+            ggml_tensor * sum = ggml_add(ctx, g4, beta);
+            ggml_set_name(sum, "sum_gb");
+            verify.push_back(sum);
+            return sum;
+        }
+        return beta;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            init_tensor_uniform(t, -1.0f, 1.0f);
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -6645,6 +6828,39 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_F32,  true, 7)); // bias=-0.0f
     test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_Q8_0, true, 8)); // scale view_src != nullptr
     test_cases.emplace_back(new test_kpool_mean(128, 3, 16, GGML_TYPE_BF16, true, 0)); // unsupported BF16
+
+    // MUL_MAT_GDN_BA: Q8_0 ssm_ba + {ADD+SOFTPLUS+MUL, SIGMOID} dual output + standalone ck4
+    for (int64_t t : { 1, 2, 3, 4, 5, 6, 7, 8 }) {
+        test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, t, 1, test_mul_mat_gdn_ba::STD));
+    }
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 4, 1, test_mul_mat_gdn_ba::BETA_FIRST));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 1, 1, test_mul_mat_gdn_ba::SWAP_ADD_MUL));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 3, 1, test_mul_mat_gdn_ba::EXT_CONSUMERS));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 2, 2, test_mul_mat_gdn_ba::STD)); // multi-seq T=4
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 4, 2, test_mul_mat_gdn_ba::STD)); // multi-seq T=8 MMA
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 4, 1, test_mul_mat_gdn_ba::STD, 2, 1)); // ne12 batch
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 3, 1, test_mul_mat_gdn_ba::STD, 1, 2)); // ne13 batch
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 1, 1, test_mul_mat_gdn_ba::STD, 2, 3)); // ne12+ne13 batch
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(256,  64, 7, 1, test_mul_mat_gdn_ba::STD)); // MMA tail ib < nb
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(512,  16, 4, 1, test_mul_mat_gdn_ba::STD));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(1024, 128, 3, 1, test_mul_mat_gdn_ba::STD));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(1024, 2,  5, 1, test_mul_mat_gdn_ba::STD));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 8, 1, test_mul_mat_gdn_ba::BETA_FIRST));
+    // Standalone ck4 path (LoRA ADD on ba blocks fusion)
+    for (int64_t t : { 1, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, t, 1, test_mul_mat_gdn_ba::LORA_ADD_ON_BA));
+    }
+    // Negative cases (must reject fusion cleanly and match CPU)
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 4, 1, test_mul_mat_gdn_ba::NEG_MULTI_USE_BA));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 4, 1, test_mul_mat_gdn_ba::NEG_BA_OUTPUT));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 4, 1, test_mul_mat_gdn_ba::NEG_ALIAS_GATE_BETA));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 1, 1, test_mul_mat_gdn_ba::NEG_ALIAS_GATE_DT));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 4, 1, test_mul_mat_gdn_ba::NEG_UNALIGNED_SRC1));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 4, 1, test_mul_mat_gdn_ba::NEG_NON1D_DT));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 4, 1, test_mul_mat_gdn_ba::NEG_BAD_VIEW_OFFS));
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 9, 1, test_mul_mat_gdn_ba::STD)); // T=9 > 8
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 130, 4, 1, test_mul_mat_gdn_ba::STD)); // ne01 > 128
+    test_cases.emplace_back(new test_mul_mat_gdn_ba(288,  64, 4, 1, test_mul_mat_gdn_ba::STD)); // ne00 % 256 != 0
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

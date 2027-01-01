@@ -636,6 +636,28 @@ typedef struct {
 
 typedef struct {
     ggml_metal_kargs_mul_mv mv;
+    uint64_t nb_b1;
+    uint64_t nb_b2;
+    uint64_t nb_b3;
+    uint64_t nb_g1;
+    uint64_t nb_g2;
+    int32_t  n_st;
+    int32_t  _pad;
+} ggml_metal_kargs_mul_mv_gdn_ba;
+
+typedef struct {
+    ggml_metal_kargs_mul_mv_ext mv;
+    uint64_t nb_b1;
+    uint64_t nb_b2;
+    uint64_t nb_b3;
+    uint64_t nb_g1;
+    uint64_t nb_g2;
+    int32_t  n_st;
+    int32_t  _pad;
+} ggml_metal_kargs_mul_mv_mma_gdn_ba;
+
+typedef struct {
+    ggml_metal_kargs_mul_mv mv;
     uint64_t nb_sc1;
     uint64_t nb_sc2;
     uint64_t nb_lo1;
