@@ -8,6 +8,7 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 
+#include <cmath>
 #include <cstdio>
 #include <vector>
 
@@ -273,13 +274,141 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+// verify ggml_graph_clear() and ggml_graph_cpy() reset uid = 0 so a mutated graph with the same
+// n_nodes (e.g. [VIEW, RELU] -> [SQR, RELU]) never hits a stale fusion cache entry and skips node 0
+static bool check_mutable_graph_uid_invalidation() {
+    ggml_backend_dev_t dev_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev_gpu) {
+        std::printf("mutable graph uid invalidation: skipped (no GPU device)\n");
+        return true;
+    }
+
+    ggml_backend_t be_gpu = ggml_backend_dev_init(dev_gpu, nullptr);
+    if (!be_gpu) {
+        std::printf("mutable graph uid invalidation: FAIL (backend init failed)\n");
+        return false;
+    }
+
+    constexpr int64_t ne0 = 64;
+    ggml_init_params params = {
+        n_tensors * ggml_tensor_overhead() +
+            3 * ggml_graph_overhead() +
+            ggml_graph_overhead_custom(GGML_DEFAULT_GRAPH_SIZE, true),
+        nullptr,
+        true,
+    };
+    ggml_context * ctx = ggml_init(params);
+
+    ggml_tensor * x      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
+    ggml_tensor * v      = ggml_view_1d(ctx, x, ne0, 0);
+    ggml_tensor * r_view = ggml_relu(ctx, v);
+    ggml_tensor * s      = ggml_sqr(ctx, x);
+    ggml_tensor * r_sqr  = ggml_relu(ctx, s);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be_gpu);
+    bool ok = (buf != nullptr);
+
+    std::vector<float> h_x(ne0), h_zero(ne0, 0.0f), h_out(ne0, 0.0f);
+    for (int64_t i = 0; i < ne0; ++i) {
+        h_x[i] = (i % 2 == 0) ? -2.0f - 0.25f * (float) (i % 7) : 1.5f + 0.25f * (float) (i % 5);
+    }
+
+    auto verify_sqr_relu = [&](const char * label, ggml_tensor * out_t) -> bool {
+        ggml_backend_tensor_get(out_t, h_out.data(), 0, ne0 * sizeof(float));
+        for (int64_t i = 0; i < ne0; ++i) {
+            const float expected = h_x[i] * h_x[i];
+            if (std::fabs(h_out[i] - expected) > 1e-4f) {
+                std::printf("%s: mismatch at %lld: got %f expected %f (stale filtered index?): FAIL\n",
+                        label, (long long) i, h_out[i], expected);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (ok) {
+        ggml_backend_tensor_set(x, h_x.data(), 0, ne0 * sizeof(float));
+
+        // 1. [VIEW, RELU] (uid != 0) -> ggml_graph_clear() -> [SQR, RELU] (same n_nodes = 2)
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, r_view);
+        const bool n1_ok = (gf->n_nodes == 2);
+        gf->uid = 0x1000001ULL;
+        ok = ok && n1_ok && (ggml_backend_graph_compute(be_gpu, gf) == GGML_STATUS_SUCCESS);
+
+        ggml_graph_clear(gf);
+        const bool clear_uid_ok = (gf->uid == 0);
+        ok = ok && clear_uid_ok;
+        if (!clear_uid_ok) {
+            std::printf("ggml_graph_clear did not reset uid (got %llu): FAIL\n", (unsigned long long) gf->uid);
+        }
+
+        // Poison s and r_sqr buffers with 0 so skipping SQR would yield 0 instead of x^2.
+        ggml_backend_tensor_set(s,     h_zero.data(), 0, ne0 * sizeof(float));
+        ggml_backend_tensor_set(r_sqr, h_zero.data(), 0, ne0 * sizeof(float));
+
+        ggml_build_forward_expand(gf, r_sqr);
+        ok = ok && (gf->n_nodes == 2) && (gf->uid == 0) &&
+             (ggml_backend_graph_compute(be_gpu, gf) == GGML_STATUS_SUCCESS) &&
+             verify_sqr_relu("after ggml_graph_clear", r_sqr);
+
+        // 2. [VIEW, RELU] (uid != 0) -> ggml_graph_cpy(src=[SQR, RELU], dst) -> compute dst
+        ggml_cgraph * gf_dst = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf_dst, r_view);
+        gf_dst->uid = 0x1000002ULL;
+        ok = ok && (gf_dst->n_nodes == 2) && (ggml_backend_graph_compute(be_gpu, gf_dst) == GGML_STATUS_SUCCESS);
+
+        ggml_cgraph * gf_src = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf_src, r_sqr);
+        gf_src->uid = 0x1000003ULL;
+
+        ggml_graph_cpy(gf_src, gf_dst);
+        const bool cpy_uid_ok = (gf_dst->uid == 0);
+        ok = ok && cpy_uid_ok;
+        if (!cpy_uid_ok) {
+            std::printf("ggml_graph_cpy did not reset dst->uid (got %llu): FAIL\n", (unsigned long long) gf_dst->uid);
+        }
+
+        ggml_backend_tensor_set(s,     h_zero.data(), 0, ne0 * sizeof(float));
+        ggml_backend_tensor_set(r_sqr, h_zero.data(), 0, ne0 * sizeof(float));
+        ok = ok && (gf_dst->n_nodes == 2) &&
+             (ggml_backend_graph_compute(be_gpu, gf_dst) == GGML_STATUS_SUCCESS) &&
+             verify_sqr_relu("after ggml_graph_cpy", r_sqr);
+
+        // 3. ggml_graph_add_node resets uid, while ggml_graph_reset preserves uid
+        ggml_cgraph * gf_grad = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE, true);
+        ggml_build_forward_expand(gf_grad, r_sqr);
+        const uint64_t saved_uid = 0x1000004ULL;
+        gf_grad->uid = saved_uid;
+        ggml_graph_reset(gf_grad);
+        if (gf_grad->uid != saved_uid) {
+            std::printf("ggml_graph_reset unexpectedly cleared uid: FAIL\n");
+            ok = false;
+        }
+        ggml_graph_add_node(gf_grad, r_view);
+        if (gf_grad->uid != 0) {
+            std::printf("ggml_graph_add_node did not reset uid: FAIL\n");
+            ok = false;
+        }
+    }
+
+    if (buf) {
+        ggml_backend_buffer_free(buf);
+    }
+    ggml_free(ctx);
+    ggml_backend_free(be_gpu);
+
+    std::printf("mutable graph uid invalidation (clear/cpy/add_node/reset): %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_mutable_graph_uid_invalidation() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }

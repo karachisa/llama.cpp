@@ -7587,6 +7587,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
 
         cgraph->leafs[cgraph->n_leafs] = node;
         cgraph->n_leafs++;
+        cgraph->uid = 0;
     } else {
         GGML_ASSERT(cgraph->n_nodes < cgraph->size);
 
@@ -7596,6 +7597,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
 
         cgraph->nodes[cgraph->n_nodes] = node;
         cgraph->n_nodes++;
+        cgraph->uid = 0;
     }
 
     return node_hash_pos;
@@ -7849,6 +7851,7 @@ void ggml_graph_cpy(struct ggml_cgraph * src, struct ggml_cgraph * dst) {
     dst->n_leafs = src->n_leafs;
     dst->n_nodes = src->n_nodes;
     dst->order   = src->order;
+    dst->uid     = 0;
 
     for (int i = 0; i < src->n_leafs; ++i) {
         dst->leafs[i] = src->leafs[i];
@@ -7946,6 +7949,7 @@ void ggml_graph_reset(struct ggml_cgraph * cgraph) {
 void ggml_graph_clear(struct ggml_cgraph * cgraph) {
     cgraph->n_leafs = 0;
     cgraph->n_nodes = 0;
+    cgraph->uid     = 0;
     ggml_hash_set_reset(&cgraph->visited_hash_set);
 }
 
@@ -7975,6 +7979,7 @@ void ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tenso
     GGML_ASSERT(cgraph->size > cgraph->n_nodes);
     cgraph->nodes[cgraph->n_nodes] = tensor;
     cgraph->n_nodes++;
+    cgraph->uid = 0;
 }
 
 struct ggml_tensor * ggml_graph_get_tensor(const struct ggml_cgraph * cgraph, const char * name) {
