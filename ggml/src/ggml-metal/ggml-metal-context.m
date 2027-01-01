@@ -60,8 +60,9 @@ struct ggml_metal {
     id<MTLCaptureScope> capture_scope;
 
     // command buffer state
-    int n_cb;           // number of extra threads used to submit the command buffers
-    int n_nodes_chunk;  // subsequent chunk size for n_cb == 1 (chunk 0 capped at 256)
+    int n_cb;                // number of extra threads used to submit the command buffers
+    int n_nodes_chunk;       // subsequent chunk size for n_cb == 1
+    int n_nodes_chunk_first; // chunk 0 size for n_cb == 1 (default MIN(256, n_nodes_chunk))
 
     // first node of each extra command buffer, then the end of the graph
     int cb_start[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
@@ -183,6 +184,18 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
                 const long v = strtol(val, &end, 10);
                 if (end != val) {
                     res->n_nodes_chunk = (int) MAX(64L, MIN(v, (long) (1 << 20)));
+                }
+            }
+        }
+
+        res->n_nodes_chunk_first = MIN(256, res->n_nodes_chunk);
+        {
+            const char * val = getenv("GGML_METAL_CHUNK_FIRST");
+            if (val) {
+                char * end = NULL;
+                const long v = strtol(val, &end, 10);
+                if (end != val) {
+                    res->n_nodes_chunk_first = (int) MAX(1L, MIN(v, (long) res->n_nodes_chunk));
                 }
             }
         }
@@ -688,7 +701,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk_first = MIN(256, ctx->n_nodes_chunk);
+            const int n_nodes_chunk_first = MIN(ctx->n_nodes_chunk_first, ctx->n_nodes_chunk);
             const int n_nodes_chunk_next  = ctx->n_nodes_chunk;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
