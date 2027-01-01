@@ -4428,16 +4428,21 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
+        const int32_t n_batch_used   = batch.size();
+        const int32_t n_batch_prompt = !generating.empty() && params_base.n_batch_prefill_with_decode > 0
+                ? n_batch_used + std::min(params_base.n_batch_prefill_with_decode, std::max(0, n_batch - n_batch_used))
+                : n_batch;
+
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
-        // next, batch any pending prompts without exceeding n_batch
+        // next, batch any pending prompts without exceeding n_batch_prompt
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok       = true;  // false means the batch is full, skip remaining slots
             bool flush_failed = false;
 
             iterate(slots, [&](server_slot & slot) {
-                if (flush_failed || !add_ok || batch.size() >= n_batch) {
+                if (flush_failed || !add_ok || batch.size() >= n_batch_prompt) {
                     return; // batch is full or flush failed, skip remaining slots
                 }
 
@@ -4471,7 +4476,7 @@ private:
                     }
 
                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
-                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch_prompt) {
                         const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
                         add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
                         slot.prompt.tokens.push_back(cur_tok);
@@ -4933,7 +4938,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_prompt) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5011,7 +5016,11 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    // limit near-end window to the active prompt budget to avoid back-to-back checkpoints
+                    const int32_t n_near_end = !generating.empty() && params_base.n_batch_prefill_with_decode > 0
+                            ? std::min(n_ubatch, params_base.n_batch_prefill_with_decode)
+                            : n_ubatch;
+                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_near_end;
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
@@ -5048,6 +5057,11 @@ private:
                     // nothing to checkpoint yet
                     // TODO: is this check needed?
                     if (do_checkpoint && pos_min < 0) {
+                        do_checkpoint = false;
+                    }
+
+                    // do not checkpoint when no prompt tokens were added for this slot in this batch
+                    if (do_checkpoint && n_tokens_cur == 0) {
                         do_checkpoint = false;
                     }
 

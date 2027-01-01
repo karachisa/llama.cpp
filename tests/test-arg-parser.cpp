@@ -418,6 +418,25 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
     }
 
+    {
+        common_params bp_params;
+        assert(bp_params.n_batch_prefill_with_decode == 0);
+
+        argv = {"binary_name", "--batch-prefill-with-decode", "16"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), bp_params, LLAMA_EXAMPLE_SERVER));
+        assert(bp_params.n_batch_prefill_with_decode == 16);
+
+        argv = {"binary_name", "--batch-prefill-with-decode", "0"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), bp_params, LLAMA_EXAMPLE_SERVER));
+        assert(bp_params.n_batch_prefill_with_decode == 0);
+
+        argv = {"binary_name", "--batch-prefill-with-decode", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), bp_params, LLAMA_EXAMPLE_SERVER));
+
+        argv = {"binary_name", "--batch-prefill-with-decode", "16"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), bp_params, LLAMA_EXAMPLE_COMMON));
+    }
+
     argv = {"binary_name", "-lm", "none"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_NONE);
@@ -551,6 +570,19 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "overwritten.gguf");
     assert(params.cpuparams.n_threads == 1010);
+
+    {
+        common_params bp_params;
+        setenv("LLAMA_ARG_BATCH_PREFILL_WITH_DECODE", "32", true);
+        argv = {"binary_name"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), bp_params, LLAMA_EXAMPLE_SERVER));
+        assert(bp_params.n_batch_prefill_with_decode == 32);
+
+        setenv("LLAMA_ARG_BATCH_PREFILL_WITH_DECODE", "-4", true);
+        argv = {"binary_name"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), bp_params, LLAMA_EXAMPLE_SERVER));
+        unsetenv("LLAMA_ARG_BATCH_PREFILL_WITH_DECODE");
+    }
 #endif // _WIN32
 
     printf("test-arg-parser: test download functions\n\n");
