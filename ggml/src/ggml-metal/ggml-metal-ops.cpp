@@ -7737,6 +7737,59 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
 
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_SCALE_PAIR) {
+            auto pipeline_pair = ggml_metal_library_get_pipeline_norm_scale_pair(lib);
+            if (pipeline_pair.pipeline &&
+                ggml_metal_pipeline_thread_execution_width(pipeline_pair) == 32 &&
+                ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_pair) >= 32) {
+                const ggml_tensor * s0    = ctx->node(idx + 1);
+                const ggml_tensor * n1    = ctx->node(idx + 2);
+                const ggml_tensor * s1    = ctx->node(idx + 3);
+                const ggml_tensor * src_q = op->src[0];
+                const ggml_tensor * src_k = n1->src[0];
+
+                ctx->count_fusions(fusion);
+
+                ggml_metal_kargs_norm_scale_pair pair_args = {
+                    /*.ne00      =*/ (int32_t) src_q->ne[0],
+                    /*.ne00_t    =*/ (int32_t) (src_q->ne[0] / 4),
+                    /*.n_heads_q =*/ (int32_t) src_q->ne[1],
+                    /*.n_heads_t =*/ (int32_t) (src_q->ne[1] + src_k->ne[1]),
+                    /*.nb01_q    =*/ src_q->nb[1],
+                    /*.nb02_q    =*/ src_q->nb[2],
+                    /*.nb03_q    =*/ src_q->nb[3],
+                    /*.nb01_k    =*/ src_k->nb[1],
+                    /*.nb02_k    =*/ src_k->nb[2],
+                    /*.nb03_k    =*/ src_k->nb[3],
+                    /*.nb1_q     =*/ s0->nb[1],
+                    /*.nb2_q     =*/ s0->nb[2],
+                    /*.nb3_q     =*/ s0->nb[3],
+                    /*.nb1_k     =*/ s1->nb[1],
+                    /*.nb2_k     =*/ s1->nb[2],
+                    /*.nb3_k     =*/ s1->nb[3],
+                    /*.eps       =*/ eps,
+                    /*.scale     =*/ ggml_get_op_params_f32(s0, 0),
+                };
+
+                ggml_metal_encoder_set_pipeline(enc, pipeline_pair);
+                ggml_metal_encoder_set_bytes   (enc, &pair_args, sizeof(pair_args), 0);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(src_q), 1);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(src_k), 2);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s0),    3);
+                ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s1),    4);
+                ggml_metal_encoder_dispatch_threadgroups(
+                        enc, pair_args.n_heads_t, (int) src_q->ne[2], (int) src_q->ne[3], 32, 1, 1);
+
+                if (debug_fusion > 1) {
+                    GGML_LOG_DEBUG("%s: fuse: RMS_NORM+SCALE+RMS_NORM+SCALE (ne00=%d, hq=%d, hk=%d, t=%lld, b=%lld)\n",
+                            __func__, pair_args.ne00, pair_args.n_heads_q, (int) src_k->ne[1],
+                            (long long) src_q->ne[2], (long long) src_q->ne[3]);
+                }
+
+                return n;
+            }
+        }
+
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_MUL_GATED) {
             n_fuse = n;
 

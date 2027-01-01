@@ -780,6 +780,27 @@ typedef struct {
 
 typedef struct {
     int32_t  ne00;
+    int32_t  ne00_t;
+    int32_t  n_heads_q;
+    int32_t  n_heads_t;
+    uint64_t nb01_q;
+    uint64_t nb02_q;
+    uint64_t nb03_q;
+    uint64_t nb01_k;
+    uint64_t nb02_k;
+    uint64_t nb03_k;
+    uint64_t nb1_q;
+    uint64_t nb2_q;
+    uint64_t nb3_q;
+    uint64_t nb1_k;
+    uint64_t nb2_k;
+    uint64_t nb3_k;
+    float    eps;
+    float    scale;
+} ggml_metal_kargs_norm_scale_pair;
+
+typedef struct {
+    int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
     int32_t  ne03;

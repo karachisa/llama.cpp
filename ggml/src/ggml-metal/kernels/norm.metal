@@ -194,6 +194,57 @@ template [[host_name("kernel_rms_norm_mul_add_f32_4")]]  kernel kernel_rms_norm_
 template [[host_name("kernel_rms_norm_mul_sig_f32_4")]]  kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 4>;
 template [[host_name("kernel_rms_norm_mul_silu_f32_4")]] kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 5>;
 
+// Paired F32 RMS_NORM + SCALE (Q and K) with identical eps and scale, 1 simdgroup (nth=32) per head.
+// Preserves the exact kernel_rms_norm_mul_f32_4_use_scale reduction tree (0 ULP bit-identical).
+[[host_name("kernel_rms_norm_scale_pair_f32_4")]]
+kernel void kernel_rms_norm_scale_pair_f32_4(
+        constant ggml_metal_kargs_norm_scale_pair & args,
+        device const char * src_q,
+        device const char * src_k,
+        device       char * dst_q,
+        device       char * dst_k,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const int h_all = (int) tgpig.x;
+    if (h_all >= args.n_heads_t) {
+        return;
+    }
+
+    const int i02 = (int) tgpig.y;
+    const int i03 = (int) tgpig.z;
+
+    const bool is_k = (h_all >= args.n_heads_q);
+    const int  h    = is_k ? (h_all - args.n_heads_q) : h_all;
+
+    device const float4 * x = (device const float4 *) (
+        is_k ? (src_k + (uint64_t) i03 * args.nb03_k + (uint64_t) i02 * args.nb02_k + (uint64_t) h * args.nb01_k)
+             : (src_q + (uint64_t) i03 * args.nb03_q + (uint64_t) i02 * args.nb02_q + (uint64_t) h * args.nb01_q));
+
+    device float4 * y = (device float4 *) (
+        is_k ? (dst_k + (uint64_t) i03 * args.nb3_k + (uint64_t) i02 * args.nb2_k + (uint64_t) h * args.nb1_k)
+             : (dst_q + (uint64_t) i03 * args.nb3_q + (uint64_t) i02 * args.nb2_q + (uint64_t) h * args.nb1_q));
+
+    if (args.ne00_t == 32) {
+        const float4 xv = x[tiisg];
+        float sumf = dot(xv, xv);
+        sumf = simd_sum(sumf);
+        const float mean  = sumf / args.ne00;
+        const float scale = 1.0f / sqrt(mean + args.eps);
+        y[tiisg] = (xv * scale) * args.scale;
+    } else {
+        float sumf = 0.0f;
+        for (int i00 = tiisg; i00 < args.ne00_t; i00 += 32) {
+            sumf += dot(x[i00], x[i00]);
+        }
+        sumf = simd_sum(sumf);
+        const float mean  = sumf / args.ne00;
+        const float scale = 1.0f / sqrt(mean + args.eps);
+        for (int i00 = tiisg; i00 < args.ne00_t; i00 += 32) {
+            y[i00] = (x[i00] * scale) * args.scale;
+        }
+    }
+}
+
 #if defined(GGML_METAL_HAS_BF16)
 // F == 1 : rms_norm (no fuse)
 // F == 2 : rms_norm + mul, the mul operand is an F32 norm weight

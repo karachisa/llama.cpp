@@ -53,6 +53,7 @@ enum ggml_metal_pipeline_hot_kind : uint8_t {
     GGML_METAL_HOT_UNARY,
     GGML_METAL_HOT_BIN,
     GGML_METAL_HOT_NORM,
+    GGML_METAL_HOT_NORM_SCALE_PAIR,
     GGML_METAL_HOT_CPY,
     GGML_METAL_HOT_GET_ROWS,
     GGML_METAL_HOT_ROPE,
@@ -4439,6 +4440,35 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale(ggml_
     }
 
     res.smem = 32*sizeof(float);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale_pair(ggml_metal_library_t lib) {
+    const ggml_metal_pipeline_hot_key hot_key = {
+        (uint64_t) GGML_METAL_HOT_NORM_SCALE_PAIR,
+        0,
+        0,
+    };
+
+    ggml_metal_pipeline_with_params res;
+    if (ggml_metal_library_hot_get(lib, hot_key, &res)) {
+        return res;
+    }
+
+    const char * base = "kernel_rms_norm_scale_pair_f32_4";
+    const char * name = base;
+
+    res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    res.smem = 0;
+
+    if (res.pipeline) {
+        ggml_metal_library_hot_put(lib, hot_key, res);
+    }
 
     return res;
 }

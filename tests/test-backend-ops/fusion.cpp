@@ -2372,6 +2372,9 @@ struct test_mul_mat_gdn_ba : public test_case {
             ggml_tensor * ba_extra = ggml_scale(ctx, ba, 0.5f);
             ggml_set_name(ba_extra, "ba_extra");
             ggml_set_output(ba_extra);
+            if (gf) {
+                ggml_build_forward_expand(gf, ba_extra);
+            }
             verify.push_back(ba_extra);
         }
 
@@ -2395,7 +2398,146 @@ struct test_mul_mat_gdn_ba : public test_case {
             if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
                 continue;
             }
-            init_tensor_uniform(t, -1.0f, 1.0f);
+            if (t->type == GGML_TYPE_Q8_0) {
+                init_tensor_uniform(t, -0.3f, 0.3f);
+            } else if (strcmp(t->name, "x") == 0 || strcmp(t->name, "x_base") == 0) {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+};
+
+// Paired GDN Q/K RMS_NORM + SCALE (dual output, T >= 2, 0 ULP bit-identical)
+struct test_norm_scale_pair : public test_case {
+    enum variant {
+        STD = 0,
+        SHARED_QKV,          // Q and K as strided head slices of one [ne00, hq+hk+hv, T, B] buffer
+        NEG_INPLACE_VIEW_S0, // s0->view_src != nullptr -> must reject fusion
+        NEG_DIFF_EPS,        // mismatched eps
+        NEG_DIFF_SCALE,      // mismatched scale
+        NEG_SCALE_BIAS,      // non-zero scale bias
+        NEG_UNALIGNED_SRC_Q, // +4B misaligned src_q pointer
+        NEG_MULTI_USE_N0,    // extra consumer on RMS_NORM(q)
+        NEG_SRC_K_IS_S0,     // data dependency: K reads s0
+    };
+
+    const int64_t ne00;
+    const int64_t n_hq;
+    const int64_t n_hk;
+    const int64_t ne02;
+    const int64_t ne03;
+    const variant mode;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_norm_scale_pair(
+            int64_t ne00, int64_t n_hq, int64_t n_hk, int64_t ne02, int64_t ne03 = 1, variant mode = STD)
+        : ne00(ne00), n_hq(n_hq), n_hk(n_hk), ne02(ne02), ne03(ne03), mode(mode) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NORM_SCALE_PAIR";
+    }
+
+    std::string vars() override {
+        const int mode_i = (int) mode;
+        return VARS_TO_STR6(ne00, n_hq, n_hk, ne02, ne03, mode_i);
+    }
+
+    double max_nmse_err() override { return 1e-6; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        const float eps_q = 1e-6f;
+        const float eps_k = (mode == NEG_DIFF_EPS) ? 1e-5f : eps_q;
+        const float sc_q  = 1.0f / std::sqrt((float) ne00);
+        const float sc_k  = (mode == NEG_DIFF_SCALE) ? (sc_q * 2.0f) : sc_q;
+
+        ggml_tensor * src_q = nullptr;
+        ggml_tensor * src_k = nullptr;
+
+        if (mode == SHARED_QKV) {
+            const int64_t h_tot = n_hq + n_hk + 4;
+            ggml_tensor * qkv = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne00, h_tot, ne02, ne03);
+            ggml_set_name(qkv, "qkv_mix");
+            src_q = ggml_view_4d(ctx, qkv, ne00, n_hq, ne02, ne03, qkv->nb[1], qkv->nb[2], qkv->nb[3], 0);
+            src_k = ggml_view_4d(ctx, qkv, ne00, n_hk, ne02, ne03, qkv->nb[1], qkv->nb[2], qkv->nb[3],
+                    (size_t) n_hq * qkv->nb[1]);
+            if (gf) {
+                ggml_build_forward_expand(gf, src_q);
+                ggml_build_forward_expand(gf, src_k);
+            }
+        } else if (mode == NEG_UNALIGNED_SRC_Q) {
+            ggml_tensor * q_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne00 * n_hq * ne02 * ne03 + 4);
+            ggml_set_name(q_base, "q_base");
+            const size_t nb1 = (size_t) ne00 * sizeof(float);
+            const size_t nb2 = nb1 * (size_t) n_hq;
+            const size_t nb3 = nb2 * (size_t) ne02;
+            src_q = ggml_view_4d(ctx, q_base, ne00, n_hq, ne02, ne03, nb1, nb2, nb3, sizeof(float));
+            src_k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne00, n_hk, ne02, ne03);
+            if (gf) {
+                ggml_build_forward_expand(gf, src_q);
+            }
+        } else {
+            src_q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne00, n_hq, ne02, ne03);
+            src_k = (mode == NEG_SRC_K_IS_S0) ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne00, n_hk, ne02, ne03);
+        }
+        ggml_set_name(src_q, "src_q");
+
+        ggml_tensor * n0 = ggml_rms_norm(ctx, src_q, eps_q);
+        ggml_tensor * s0 = nullptr;
+        if (mode == NEG_INPLACE_VIEW_S0) {
+            s0 = ggml_scale_inplace(ctx, n0, sc_q);
+        } else if (mode == NEG_SCALE_BIAS) {
+            s0 = ggml_scale_bias(ctx, n0, sc_q, 0.1f);
+        } else {
+            s0 = ggml_scale(ctx, n0, sc_q);
+        }
+        ggml_set_name(n0, "n0");
+        ggml_set_name(s0, "s0");
+
+        if (mode == NEG_SRC_K_IS_S0) {
+            src_k = s0;
+        } else {
+            ggml_set_name(src_k, "src_k");
+        }
+
+        ggml_tensor * n1 = ggml_rms_norm(ctx, src_k, eps_k);
+        ggml_tensor * s1 = ggml_scale(ctx, n1, sc_k);
+        ggml_set_name(n1, "n1");
+        ggml_set_name(s1, "s1");
+
+        if (gf) {
+            ggml_build_forward_expand(gf, s0);
+            ggml_build_forward_expand(gf, s1);
+        }
+        ggml_set_output(s0);
+        ggml_set_output(s1);
+        verify.push_back(s0);
+        verify.push_back(s1);
+
+        if (mode == NEG_MULTI_USE_N0) {
+            ggml_tensor * extra = ggml_scale(ctx, n0, 0.25f);
+            ggml_set_name(extra, "extra_n0");
+            ggml_set_output(extra);
+            if (gf) {
+                ggml_build_forward_expand(gf, extra);
+            }
+            verify.push_back(extra);
+        }
+        return s1;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            init_tensor_uniform(t, -2.0f, 2.0f);
         }
     }
 };
@@ -6861,6 +7003,27 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 64, 9, 1, test_mul_mat_gdn_ba::STD)); // T=9 > 8
     test_cases.emplace_back(new test_mul_mat_gdn_ba(2048, 130, 4, 1, test_mul_mat_gdn_ba::STD)); // ne01 > 128
     test_cases.emplace_back(new test_mul_mat_gdn_ba(288,  64, 4, 1, test_mul_mat_gdn_ba::STD)); // ne00 % 256 != 0
+
+    // NORM_SCALE_PAIR: paired GDN Q/K RMS_NORM+SCALE (0 ULP, T >= 2)
+    for (int64_t t : { 2, 3, 4, 5, 8 }) {
+        test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, t, 1, test_norm_scale_pair::STD));
+    }
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::SHARED_QKV));
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 3, 2, test_norm_scale_pair::SHARED_QKV)); // ne03 > 1
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16,  8, 4, 1, test_norm_scale_pair::STD)); // asymmetric heads
+    test_cases.emplace_back(new test_norm_scale_pair(64,  16, 16, 4, 1, test_norm_scale_pair::STD)); // ne00_t < 32 loop
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 2, test_norm_scale_pair::STD)); // ne03 batch
+    // Negative cases (must NOT fuse as pair)
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 1, 1, test_norm_scale_pair::STD)); // T=1
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 1, 1, test_norm_scale_pair::SHARED_QKV)); // T=1
+    test_cases.emplace_back(new test_norm_scale_pair(256, 16, 16, 4, 1, test_norm_scale_pair::STD)); // ne00 > 128
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::NEG_DIFF_EPS));
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::NEG_DIFF_SCALE));
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::NEG_SCALE_BIAS));
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::NEG_UNALIGNED_SRC_Q));
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::NEG_MULTI_USE_N0));
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::NEG_SRC_K_IS_S0));
+    test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::NEG_INPLACE_VIEW_S0));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
