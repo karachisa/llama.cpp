@@ -2542,6 +2542,166 @@ struct test_norm_scale_pair : public test_case {
     }
 };
 
+// Adjacent paired Q8_0 x F32 matmuls sharing src1 (ShExp gate+up, QSA wk+wv)
+struct test_mul_mat_pair_q8_0 : public test_case {
+    enum variant {
+        STD = 0,
+        SWIGLU_CHAIN,        // op0 (gate) + op1 (up) -> swiglu_split(op0, op1)
+        NEG_ALIAS_OP0_OP1,   // op1 aliases op0 (op1->data == op0->data via view_src, must reject pair)
+        NEG_OP1_DEPENDS_OP0, // op1 reads op0 as src1 (must reject pair)
+        NEG_OP1_MUL_MAT_ADD, // op1 anchored by MUL_MAT_ADD (must reject pair and keep MMA ADD fusion)
+        NEG_UNALIGNED_SRC1,  // +4B misaligned src1 view (must fall back cleanly)
+        NEG_CONCURRENT_RAW,  // prior CPY writes op1->src[0] while op0 is independent (mem_ranges RAW hazard)
+    };
+
+    const int64_t ne00;
+    const int64_t ne01;
+    const int64_t ne11;
+    const int64_t ne02;
+    const int64_t ne03;
+    const int64_t r2;
+    const int64_t r3;
+    const variant mode;
+
+    std::vector<ggml_tensor *> verify;
+
+    test_mul_mat_pair_q8_0(
+            int64_t ne00, int64_t ne01, int64_t ne11,
+            variant mode = STD, int64_t ne02 = 1, int64_t ne03 = 1, int64_t r2 = 1, int64_t r3 = 1)
+        : ne00(ne00), ne01(ne01), ne11(ne11), ne02(ne02), ne03(ne03), r2(r2), r3(r3), mode(mode) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_PAIR_Q8_0";
+    }
+
+    std::string vars() override {
+        const int mode_i = (int) mode;
+        return VARS_TO_STR8(ne00, ne01, ne11, ne02, ne03, r2, r3, mode_i);
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        const int64_t ne12 = ne02 * r2;
+        const int64_t ne13 = ne03 * r3;
+
+        ggml_tensor * w_a = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, ne00, ne01, ne02, ne03);
+        ggml_set_name(w_a, "w_a");
+
+        ggml_tensor * w_b = nullptr;
+        if (mode == NEG_CONCURRENT_RAW) {
+            // Prior op writes w_b_dst (F32 -> Q8_0 CPY) right before op0; op0 is independent of w_b_dst
+            // so op0 runs concurrently with CPY, while op1 reads w_b_dst (RAW hazard in mem_ranges).
+            ggml_tensor * w_b_f32 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne00, ne01, ne02, ne03);
+            ggml_tensor * w_b_dst = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, ne00, ne01, ne02, ne03);
+            ggml_set_name(w_b_f32, "w_b_f32");
+            ggml_set_name(w_b_dst, "w_b_dst");
+            ggml_tensor * cpy = ggml_cpy(ctx, w_b_f32, w_b_dst);
+            ggml_set_name(cpy, "cpy_w_b");
+            if (gf) {
+                ggml_build_forward_expand(gf, cpy);
+            }
+            w_b = cpy;
+        } else if (mode == NEG_OP1_DEPENDS_OP0) {
+            w_b = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, ne01, ne01, ne02, ne03);
+            ggml_set_name(w_b, "w_b");
+        } else {
+            w_b = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, ne00, ne01, ne02, ne03);
+            ggml_set_name(w_b, "w_b");
+        }
+
+        ggml_tensor * x = nullptr;
+        if (mode == NEG_UNALIGNED_SRC1) {
+            ggml_tensor * x_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne00 * ne11 * ne12 * ne13 + 4);
+            ggml_set_name(x_base, "x_base");
+            x = ggml_view_4d(ctx, x_base, ne00, ne11, ne12, ne13,
+                    (size_t) ne00 * sizeof(float),
+                    (size_t) ne00 * ne11 * sizeof(float),
+                    (size_t) ne00 * ne11 * ne12 * sizeof(float),
+                    sizeof(float));
+            if (gf) {
+                ggml_build_forward_expand(gf, x);
+            }
+        } else {
+            x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne00, ne11, ne12, ne13);
+        }
+        ggml_set_name(x, "x");
+
+        ggml_tensor * op0 = ggml_mul_mat(ctx, w_a, x);
+        ggml_set_name(op0, "mm_a");
+
+        ggml_tensor * op1 = (mode == NEG_OP1_DEPENDS_OP0)
+            ? ggml_mul_mat(ctx, w_b, op0)
+            : ggml_mul_mat(ctx, w_b, x);
+        ggml_set_name(op1, "mm_b");
+
+        if (mode == SWIGLU_CHAIN) {
+            ggml_tensor * out = ggml_swiglu_split(ctx, op0, op1);
+            ggml_set_name(out, "swiglu_out");
+            if (gf) {
+                ggml_build_forward_expand(gf, op0);
+                ggml_build_forward_expand(gf, op1);
+                ggml_build_forward_expand(gf, out);
+            }
+            ggml_set_output(out);
+            verify.push_back(out);
+            return out;
+        }
+
+        if (mode == NEG_ALIAS_OP0_OP1) {
+            // Force op1 to share op0's backing buffer (op0->data == op1->data)
+            op1->view_src  = op0;
+            op1->view_offs = 0;
+            if (gf) {
+                ggml_build_forward_expand(gf, op0);
+                ggml_build_forward_expand(gf, op1);
+            }
+            ggml_set_output(op1);
+            verify.push_back(op1);
+            return op1;
+        }
+
+        if (mode == NEG_OP1_MUL_MAT_ADD) {
+            ggml_tensor * res = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne01, ne11, ne12, ne13);
+            ggml_set_name(res, "res");
+            ggml_tensor * add = ggml_add(ctx, op1, res);
+            ggml_set_name(add, "add_b");
+            if (gf) {
+                ggml_build_forward_expand(gf, op0);
+                ggml_build_forward_expand(gf, add);
+            }
+            ggml_set_output(op0);
+            ggml_set_output(add);
+            verify.push_back(op0);
+            verify.push_back(add);
+            return add;
+        }
+
+        if (gf) {
+            ggml_build_forward_expand(gf, op0);
+            ggml_build_forward_expand(gf, op1);
+        }
+        ggml_set_output(op0);
+        ggml_set_output(op1);
+        verify.push_back(op0);
+        verify.push_back(op1);
+        return op1;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            init_tensor_uniform(t, -1.0f, 1.0f);
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -7026,6 +7186,44 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::NEG_MULTI_USE_N0));
     test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::NEG_SRC_K_IS_S0));
     test_cases.emplace_back(new test_norm_scale_pair(128, 16, 16, 4, 1, test_norm_scale_pair::NEG_INPLACE_VIEW_S0));
+
+    // MUL_MAT_PAIR_Q8_0: dual-pointer paired dispatch for adjacent Q8_0 matmuls sharing src1
+    {
+        using V = test_mul_mat_pair_q8_0::variant;
+        for (int64_t t : { 1, 2, 3, 4, 5, 8, 9 }) {
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(2048, 512, t, V::STD));
+        }
+        // Production ShExp gate+up -> SwiGLU chain (verifies mem_ranges registers both op0 & op1 dst)
+        for (int64_t t : { 1, 3, 4, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(2048, 512, t, V::SWIGLU_CHAIN));
+        }
+        // Odd ne01 bounds (511, 513) and non-multiple-of-512 K tail (2080)
+        for (int64_t t : { 1, 3, 4, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(2048, 511, t, V::STD));
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(2048, 513, t, V::STD));
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(2080, 512, t, V::STD));
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(2080, 511, t, V::STD));
+        }
+        // Gate boundaries (min K=512, min M=128, max M=2048)
+        for (int64_t t : { 1, 3 }) {
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0( 512,  128, t, V::STD));
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0( 544,  129, t, V::STD));
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(2048, 2048, t, V::STD));
+        }
+        // 4D broadcast (ne02=2, ne03=2, r2=2, r3=2 -> ne12=4, ne13=4)
+        for (int64_t t : { 1, 3, 4, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(512, 128, t, V::STD, 2, 2, 2, 2));
+        }
+        test_cases.emplace_back(new test_mul_mat_pair_q8_0(544, 129, 3, V::STD, 2, 2, 2, 2));
+        // Negative safety cases: op0/op1 alias, op1->op0 dependency, op1 MUL_MAT_ADD anchor, +4B unaligned src1, concurrent RAW hazard
+        for (int64_t t : { 1, 3, 4 }) {
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(2048, 512, t, V::NEG_ALIAS_OP0_OP1));
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0( 512, 512, t, V::NEG_OP1_DEPENDS_OP0));
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(2048, 512, t, V::NEG_OP1_MUL_MAT_ADD));
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0(2048, 512, t, V::NEG_UNALIGNED_SRC1));
+            test_cases.emplace_back(new test_mul_mat_pair_q8_0( 512, 256, t, V::NEG_CONCURRENT_RAW));
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

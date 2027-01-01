@@ -691,6 +691,89 @@ kernel void kernel_mul_mv_q8_0_f32_sgr(
     }
 }
 
+// Dual-pointer paired Q8_0 SGR kernel for T = 1 (independent simdgroups, 4 rows/sg, zero shmem/barriers):
+// dispatches two adjacent Q8_0 mat-vecs sharing src1 in one grid (2 * ceil(ne01 / (4 * NSG)) x ne11 x ne12 * ne13).
+[[host_name("kernel_pair_q8_0_f32_sgr")]]
+kernel void kernel_pair_q8_0_f32_sgr(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0_a,
+        device const char * src0_b,
+        device const char * src1,
+        device       char * dst_a,
+        device       char * dst_b,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short NR0 = 4;
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NQ  = 8;
+
+    const short NSG       = FC_mul_mv_nsg;
+    const uint  nr0_tg    = (uint) NR0 * (uint) NSG;
+    const uint  n_tg_half = ((uint) args.ne01 + nr0_tg - 1u) / nr0_tg;
+    const bool  is_b      = (tgpig.x >= n_tg_half);
+    const uint  gx        = is_b ? (tgpig.x - n_tg_half) : tgpig.x;
+
+    const int r0 = (int) (gx * nr0_tg) + NR0 * (int) sgitg;
+    if (r0 >= args.ne01) {
+        return;
+    }
+
+    device const char * src0 = is_b ? src0_b : src0_a;
+    device       char * dst  = is_b ? dst_b  : dst_a;
+
+    const int nb = args.ne00 / QK8_0;
+    const int r1 = (int) tgpig.y;
+    const int im = (int) tgpig.z;
+
+    const uint i12 = (uint) im % (uint) FC_mul_mv_ne12;
+    const uint i13 = (uint) im / (uint) FC_mul_mv_ne12;
+
+    const uint64_t offset0_base = (uint64_t) (i12 / (uint) FC_mul_mv_r2) * args.nb02
+                                + (uint64_t) (i13 / (uint) FC_mul_mv_r3) * args.nb03;
+    const uint64_t offset1      = (uint64_t) r1 * args.nb11
+                                + (uint64_t) i12 * args.nb12
+                                + (uint64_t) i13 * args.nb13;
+
+    device const float * y = (device const float *) (src1 + offset1);
+
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int r = min(r0 + (int) row, args.ne01 - 1);
+        ax[row] = (device const block_q8_0 *) (src0 + offset0_base + (uint64_t) r * args.nb01);
+    }
+
+    float sumf[NR0] = { 0.f, 0.f, 0.f, 0.f };
+
+    const short ix = tiisg / (NW / NQ); // 0..7
+    const short il = tiisg % (NW / NQ); // 0..3
+
+    device const float * yb = y + ix * QK8_0 + il * NQ;
+
+    for (int ib = ix; ib < nb; ib += NQ) {
+        const float4 y0 = float4(yb[0], yb[1], yb[2], yb[3]);
+        const float4 y1 = float4(yb[4], yb[5], yb[6], yb[7]);
+
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const int8_t * qs = ax[row][ib].qs + il * NQ;
+            const float4 q0 = float4(qs[0], qs[1], qs[2], qs[3]);
+            const float4 q1 = float4(qs[4], qs[5], qs[6], qs[7]);
+            sumf[row] += (dot(q0, y0) + dot(q1, y1)) * (float) ax[row][ib].d;
+        }
+
+        yb += NQ * QK8_0;
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t) im * args.ne0 * args.ne1 + (uint64_t) r1 * args.ne0;
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+        if (tiisg == 0 && r0 + (int) row < args.ne01) {
+            dst_f32[r0 + row] = tot;
+        }
+    }
+}
+
 // Multi-token (R1 = 2..4) Q8_0 mat-vec for small-M large-K matrices (e.g. [8192,260], [2048,64]):
 // reads each block_q8_0 once across R1 tokens while splitting K across NSG simdgroups to fill all GPU cores
 template<short NR0, short R1>

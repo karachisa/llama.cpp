@@ -634,6 +634,180 @@ kernel void kernel_mul_mv_mma_q8_0_f32_nt1_rt1_u2(
     }
 }
 
+// Dual-pointer paired Q8_0 MMA kernel (NT = 2, RT = 1, NSG = 16, 2x-unrolled strided-K):
+// dispatches two adjacent Q8_0 matmuls sharing src1 in a single grid
+// (2 * ceil(ne01 / 16) x ceil(ne11 / 8) x ne12 * ne13) with zero OOB reads on odd ne01.
+[[host_name("kernel_pair_mma_q8_0_f32_nt2_rt1_u2")]]
+kernel void kernel_pair_mma_q8_0_f32_nt2_rt1_u2(
+        constant ggml_metal_kargs_mul_mv_ext & args,
+        device const char * src0_a,
+        device const char * src0_b,
+        device const char * src1,
+        device       char * dst_a,
+        device       char * dst_b,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    using Q = mul_mv_mma_q8_0;
+
+    const short NSG       = FC_mul_mv_mma_nsg;
+    const uint  n_tg_half = ((uint) args.ne01 + 15u) / 16u;
+    const bool  is_b      = (tgpig.x >= n_tg_half);
+    const uint  gx        = is_b ? (tgpig.x - n_tg_half) : tgpig.x;
+
+    device const char * src0 = is_b ? src0_b : src0_a;
+    device       char * dst  = is_b ? dst_b  : dst_a;
+
+    const short fm = mul_mv_mma_lane_fm(tiisg);
+    const short fn = mul_mv_mma_lane_fn(tiisg);
+    const int i01  = (int) (gx * 16u);
+    const int i11  = (int) (tgpig.y * 8u);
+    const int i1m  = (int) tgpig.z;
+    const int i12  = i1m % FC_mul_mv_mma_ne12;
+    const int i13  = i1m / FC_mul_mv_mma_ne12;
+
+    const uint64_t off0 = (uint64_t) (i12 / FC_mul_mv_mma_r2) * args.nb02
+                        + (uint64_t) (i13 / FC_mul_mv_mma_r3) * args.nb03;
+    const uint64_t off1 = (uint64_t) i12 * args.nb12
+                        + (uint64_t) i13 * args.nb13;
+
+    device const ushort * x[2];
+    FOR_UNROLL (short t = 0; t < 2; ++t) {
+        const int r0c = min(i01 + 8 * (int) t + (int) fm, args.ne01 - 1);
+        x[t] = (device const ushort *) (src0 + off0 + (uint64_t) r0c * args.nb01) + Q::a_off(fn);
+    }
+
+    device const float2 * y[2];
+    FOR_UNROLL (short e = 0; e < 2; ++e) {
+        const int r = min(i11 + (int) fn + (int) e, args.ne11 - 1);
+        y[e] = (device const float2 *) ((device const float *) (src1 + off1 + (uint64_t) r * args.nb11) + Q::b_off(fm));
+    }
+
+    const int nb = FC_mul_mv_mma_ne00 / Q::qk;
+    constexpr short us_blk = sizeof(typename Q::block) / 2;
+
+    float acc[2][2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f } };
+
+    int ib = (int) sgitg;
+    for (; ib + NSG < nb; ib += 2 * NSG) {
+        const int ib1 = ib + NSG;
+
+        const float2 b0_00 = y[0][ib  * (Q::qk / 2)];
+        const float2 b0_01 = y[1][ib  * (Q::qk / 2)];
+        const float2 b1_00 = y[0][ib  * (Q::qk / 2) + Q::b1];
+        const float2 b1_01 = y[1][ib  * (Q::qk / 2) + Q::b1];
+        const float2 b0_10 = y[0][ib1 * (Q::qk / 2)];
+        const float2 b0_11 = y[1][ib1 * (Q::qk / 2)];
+        const float2 b1_10 = y[0][ib1 * (Q::qk / 2) + Q::b1];
+        const float2 b1_11 = y[1][ib1 * (Q::qk / 2) + Q::b1];
+
+        FOR_UNROLL (short t = 0; t < 2; ++t) {
+            device const ushort * qs0 = x[t] + ib  * us_blk;
+            device const ushort * qs1 = x[t] + ib1 * us_blk;
+            const typename Q::quants q0 = Q::prep(Q::load(qs0));
+            const float d0 = as_type<half>(*(qs0 - Q::a_off(fn)));
+            const typename Q::quants q1 = Q::prep(Q::load(qs1));
+            const float d1 = as_type<half>(*(qs1 - Q::a_off(fn)));
+
+            {
+                simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
+                FOR_UNROLL (short s = 0; s < 4; ++s) {
+                    simdgroup_float8x8 mb;
+                    const float2 v0 = Q::b1_step(s) ? b1_00 : b0_00;
+                    const float2 v1 = Q::b1_step(s) ? b1_01 : b0_01;
+                    mb.thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
+                    mb.thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+
+                    const half2 h = Q::frag(q0, s);
+                    simdgroup_half8x8 ma;
+                    ma.thread_elements()[0] = h.x;
+                    ma.thread_elements()[1] = h.y;
+
+                    simdgroup_multiply_accumulate(mp, ma, mb, mp);
+                }
+                acc[t][0] = fma(d0, mp.thread_elements()[0], acc[t][0]);
+                acc[t][1] = fma(d0, mp.thread_elements()[1], acc[t][1]);
+            }
+
+            {
+                simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
+                FOR_UNROLL (short s = 0; s < 4; ++s) {
+                    simdgroup_float8x8 mb;
+                    const float2 v0 = Q::b1_step(s) ? b1_10 : b0_10;
+                    const float2 v1 = Q::b1_step(s) ? b1_11 : b0_11;
+                    mb.thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
+                    mb.thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+
+                    const half2 h = Q::frag(q1, s);
+                    simdgroup_half8x8 ma;
+                    ma.thread_elements()[0] = h.x;
+                    ma.thread_elements()[1] = h.y;
+
+                    simdgroup_multiply_accumulate(mp, ma, mb, mp);
+                }
+                acc[t][0] = fma(d1, mp.thread_elements()[0], acc[t][0]);
+                acc[t][1] = fma(d1, mp.thread_elements()[1], acc[t][1]);
+            }
+        }
+    }
+
+    if (ib < nb) {
+        const float2 b0_00 = y[0][ib * (Q::qk / 2)];
+        const float2 b0_01 = y[1][ib * (Q::qk / 2)];
+        const float2 b1_00 = y[0][ib * (Q::qk / 2) + Q::b1];
+        const float2 b1_01 = y[1][ib * (Q::qk / 2) + Q::b1];
+
+        FOR_UNROLL (short t = 0; t < 2; ++t) {
+            device const ushort * qs0 = x[t] + ib * us_blk;
+            const typename Q::quants q0 = Q::prep(Q::load(qs0));
+            const float d0 = as_type<half>(*(qs0 - Q::a_off(fn)));
+
+            simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            FOR_UNROLL (short s = 0; s < 4; ++s) {
+                simdgroup_float8x8 mb;
+                const float2 v0 = Q::b1_step(s) ? b1_00 : b0_00;
+                const float2 v1 = Q::b1_step(s) ? b1_01 : b0_01;
+                mb.thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
+                mb.thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+
+                const half2 h = Q::frag(q0, s);
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+
+                simdgroup_multiply_accumulate(mp, ma, mb, mp);
+            }
+            acc[t][0] = fma(d0, mp.thread_elements()[0], acc[t][0]);
+            acc[t][1] = fma(d0, mp.thread_elements()[1], acc[t][1]);
+        }
+    }
+
+    threadgroup float * red = (threadgroup float *) shmem;
+    FOR_UNROLL (short t = 0; t < 2; ++t) {
+        red[(sgitg * 2 + t) * 64 + 2 * tiisg + 0] = acc[t][0];
+        red[(sgitg * 2 + t) * 64 + 2 * tiisg + 1] = acc[t][1];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float * dst_f32 = (device float *) dst + (uint64_t) i1m * args.ne0 * args.ne1;
+    for (short idx = (short) sgitg * 32 + (short) tiisg; idx < 128; idx += NSG * 32) {
+        float sum = 0.0f;
+        for (short sg = 0; sg < NSG; ++sg) {
+            sum += red[sg * 128 + idx];
+        }
+        const short t = idx / 64;
+        const short l = (idx % 64) / 2;
+        const short e = idx % 2;
+        const int r0 = i01 + 8 * (int) t + (int) mul_mv_mma_lane_fm((ushort) l);
+        const int r1 = i11 + (int) mul_mv_mma_lane_fn((ushort) l) + (int) e;
+        if (r0 < args.ne01 && r1 < args.ne11) {
+            dst_f32[(uint64_t) r1 * args.ne0 + r0] = sum;
+        }
+    }
+}
+
 static inline float mul_mv_mma_log1p_f32(float x) {
     const float y = x / (2.0f + x);
     const float y2 = y * y;
