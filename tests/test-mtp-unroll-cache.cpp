@@ -202,6 +202,8 @@ struct mock_mtp_unroll_input : public llm_graph_input_i {
 
         // Encode (seed_token, seed_pos, n_keep, n_steps, step) into per-step F32 logits bias
         // so every cached/rebuilt run produces a deterministic, input-sensitive token sequence.
+        // Step 0 uses a small bias (1.0f) strictly below the row-dependent h_nextn_src peak (12.0f),
+        // so step 0 argmax is directly controlled by the gathered h_rows vector (catching stale h_rows).
         {
             GGML_ASSERT(ggml_backend_buffer_is_host(bias->buffer));
             const int64_t n_vocab = bias->ne[0];
@@ -216,7 +218,7 @@ struct mock_mtp_unroll_input : public llm_graph_input_i {
                 for (uint32_t s = 0; s < cfg.n_steps; ++s) {
                     const uint32_t target_id =
                         (uint32_t) ((seed_tok + seed_pos * 3 + keep_q * 7 + s * 11 + q * 13) % n_vocab);
-                    bdata[(s * cfg.n_seq + q) * n_vocab + target_id] = 10.0f;
+                    bdata[(s * cfg.n_seq + q) * n_vocab + target_id] = (s == 0) ? 1.0f : 20.0f;
                 }
                 u_off += cfg.seq_len(q);
             }
@@ -291,16 +293,25 @@ struct mock_graph_context : public llm_graph_context {
 
         ggml_tensor * cur = ggml_cast(ctx0, inp->tokens, GGML_TYPE_F32);
         if (large_scratch) {
-            // Allocate a 16 MiB intermediate tensor to force shared pool reallocation (pool->gen++).
+            // Allocate a 16 MiB intermediate tensor on MTL0 to force shared GPU pool reallocation (pool->gen++).
             ggml_tensor * big = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1024, 4096);
             big = ggml_scale(ctx0, big, 0.0f);
+            cb(big, "norm", 1);
             cur = ggml_add(ctx0, ggml_reshape_1d(ctx0, cur, n_tokens), ggml_view_1d(ctx0, big, 1, 0));
+        } else {
+            // Reserve a modest 64 KiB baseline scratch on MTL0 (like a real model's sched_reserve)
+            // without moving cur/logits off CPU, so both CPU and MTL0 pools cover n_keep=0..4.
+            ggml_tensor * gpu_pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 128, 128);
+            gpu_pad = ggml_scale(ctx0, gpu_pad, 0.0f);
+            cb(gpu_pad, "norm", 1);
+            ggml_build_forward_expand(gf, gpu_pad);
         }
 
         const int64_t n_vocab = model.vocab.n_tokens();
         ggml_tensor * logits = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur, 1, 0), 1, 1),
                 ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab, std::max<int64_t>(1, n_outputs)));
         ggml_set_output(logits);
+        ggml_backend_sched_set_tensor_backend(params.sched, logits, params.backend_cpu);
         res->t_logits = logits;
         ggml_build_forward_expand(gf, logits);
 
@@ -375,9 +386,11 @@ struct mock_graph_context : public llm_graph_context {
         inp->bias = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_vocab, n_seq, n_steps);
         ggml_set_input(inp->bias);
 
-        // Read h_nextn_src rows to exercise the real cross-context device state read path.
-        ggml_tensor * prev_h = ggml_get_rows(ctx0, h_nextn_src, inp->h_rows);
-        ggml_tensor * h_zero = ggml_scale(ctx0, ggml_view_1d(ctx0, prev_h, 1, 0), 0.0f);
+        // Read h_nextn_src rows and feed the selected row directly into step logits so
+        // stale or misindexed h_rows inputs immediately change the argmax output token.
+        ggml_tensor * prev_h = ggml_get_rows(ctx0, h_nextn_src, inp->h_rows); // [32, n_step0_tok]
+        ggml_tensor * h_sel  = ggml_get_rows(ctx0, prev_h, inp->out_ids);     // [32, n_seq]
+        ggml_tensor * h_cur  = ggml_concat(ctx0, h_sel, ggml_scale(ctx0, h_sel, 0.5f), 0); // [64, n_seq]
 
         // Exercise cb(..., "norm", il) pinning on active_sched (regression guard for P0 #1).
         const auto dev_layer1 = model.dev_layer(1);
@@ -393,18 +406,18 @@ struct mock_graph_context : public llm_graph_context {
         };
 
         for (int32_t i = 0; i < extra_norm_nodes; ++i) {
-            h_zero = ggml_scale(ctx0, h_zero, 1.0f);
-            probe_norm(h_zero);
+            h_cur = ggml_scale(ctx0, h_cur, 1.0f);
+            probe_norm(h_cur);
         }
 
         for (int32_t i = 0; i < extra_chain_ops; ++i) {
-            h_zero = ggml_scale(ctx0, h_zero, 1.0f);
+            h_cur = ggml_scale(ctx0, h_cur, 1.0f);
         }
 
         ggml_tensor * packed = nullptr;
         for (uint32_t s = 0; s < n_steps; ++s) {
             ggml_tensor * logits_s = ggml_view_2d(ctx0, inp->bias, n_vocab, n_seq, inp->bias->nb[1], s * inp->bias->nb[2]);
-            logits_s = ggml_add(ctx0, logits_s, h_zero);
+            logits_s = ggml_add(ctx0, logits_s, h_cur);
             probe_norm(logits_s);
             ggml_tensor * tok_2d = ggml_top_k(ctx0, logits_s, 1); // I32 [1, n_seq]
             ggml_tensor * tok_col = ggml_reshape_2d(ctx0, tok_2d, n_seq, 1);
@@ -587,7 +600,7 @@ static bool run_unroll_round(
             const int32_t idx = batch.add_token(seq_ids[q]);
             const llama_token tok_id = (t == n_keep_seq[q]) ? seed_tok : (llama_token) ((seed_tok + t + 1) % 64);
             batch.set_token_id(idx, tok_id);
-            batch.set_token_state_row(idx, (int32_t) (t % 8));
+            batch.set_token_state_row(idx, (int32_t) ((seed_tok + t + q * 3) % 8));
             llama_pos pos[4] = { start_pos + (llama_pos) t, 0, 0, 0 };
             batch.set_token_pos(idx, pos);
             batch.set_output(idx, t == n_keep_seq[q]);
@@ -695,7 +708,15 @@ static bool make_ctx_pair(
     }
 
     const int64_t n_embd_nextn = model.hparams.n_embd_nextn();
-    std::vector<float> rows((size_t) 8 * n_embd_nextn, 0.25f);
+    std::vector<float> rows((size_t) 8 * n_embd_nextn, 0.0f);
+    for (int64_t r = 0; r < 8; ++r) {
+        for (int64_t c = 0; c < n_embd_nextn; ++c) {
+            rows[(size_t) r * n_embd_nextn + c] = 0.1f * (float) ((r + c) % 5);
+        }
+        // Distinct dominant peak per row so changing h_rows directly changes step-0 argmax.
+        const int64_t peak_col = (r * 4 + 1) % n_embd_nextn;
+        rows[(size_t) r * n_embd_nextn + peak_col] = 12.0f;
+    }
     if (!ctx_src->set_h_nextn_rows(0, 8, rows.data())) {
         return false;
     }
@@ -728,16 +749,26 @@ int main() {
         check(env_set("LLAMA_MTP_UNROLL_CACHE_DISABLE", "1"), "setenv_disable");
         dummy_qwen4_mtp_model model(mparams);
         std::unique_ptr<llama_context> ctx_src, ctx_dft;
-        check(make_ctx_pair(model, true, ctx_src, ctx_dft), "make_ctx_pair_disabled");
+        const bool pair_ok = make_ctx_pair(model, true, ctx_src, ctx_dft) && ctx_src && ctx_dft;
+        check(pair_ok, "make_ctx_pair_disabled");
+        if (!pair_ok) {
+            env_unset("LLAMA_MTP_UNROLL_CACHE_DISABLE");
+            return 1;
+        }
         check(seed_seq(*ctx_dft, 0, prior), "seed_seq_disabled");
 
         for (size_t i = 0; i < keep_seq.size(); ++i) {
             std::vector<llama_token> toks;
+            const llama_token seed_tok = (llama_token) (20 + i);
             const bool ok = run_unroll_round(*ctx_dft, { 0 }, { keep_seq[i] }, n_steps,
-                    (llama_pos) prior, (llama_token) (20 + i), toks);
+                    (llama_pos) prior, seed_tok, toks);
             check(ok, "disabled_round_ok");
+            const llama_token exp_step0 = (llama_token) ((((seed_tok + keep_seq[i]) % 8) * 4 + 1) % 32);
+            check(!toks.empty() && toks[0] == exp_step0, "disabled_step0_reflects_h_rows");
             ref_outputs.push_back(std::move(toks));
         }
+        check(ref_outputs.size() == keep_seq.size() && ref_outputs[0][0] != ref_outputs[6][0],
+                "h_rows_changes_argmax_across_same_n_keep");
 
         check(ctx_dft->get_mtp_unroll_cache_hits() == 0, "disabled_hits_zero");
         check(ctx_dft->get_mtp_unroll_cache_misses() == 0, "disabled_misses_zero");
@@ -754,7 +785,11 @@ int main() {
     {
         dummy_qwen4_mtp_model model(mparams);
         std::unique_ptr<llama_context> ctx_src, ctx_dft;
-        check(make_ctx_pair(model, true, ctx_src, ctx_dft), "make_ctx_pair_enabled");
+        const bool pair_ok = make_ctx_pair(model, true, ctx_src, ctx_dft) && ctx_src && ctx_dft;
+        check(pair_ok, "make_ctx_pair_enabled");
+        if (!pair_ok) {
+            return 1;
+        }
         check(seed_seq(*ctx_dft, 0, prior), "seed_seq_enabled_0");
         check(seed_seq(*ctx_dft, 1, prior), "seed_seq_enabled_1");
 
@@ -982,7 +1017,11 @@ int main() {
     {
         dummy_qwen4_mtp_model model(mparams);
         std::unique_ptr<llama_context> ctx_src, ctx_dft;
-        check(make_ctx_pair(model, false, ctx_src, ctx_dft), "make_ctx_pair_standalone");
+        const bool pair_ok = make_ctx_pair(model, false, ctx_src, ctx_dft) && ctx_src && ctx_dft;
+        check(pair_ok, "make_ctx_pair_standalone");
+        if (!pair_ok) {
+            return 1;
+        }
         check(seed_seq(*ctx_dft, 0, prior), "seed_seq_standalone");
         for (size_t i = 0; i < keep_seq.size(); ++i) {
             std::vector<llama_token> toks;
@@ -1002,7 +1041,11 @@ int main() {
         dummy_qwen4_mtp_model model(mparams, /* big_graph_cap */ true);
         model.extra_chain_ops = 2200;
         std::unique_ptr<llama_context> ctx_src, ctx_dft;
-        check(make_ctx_pair(model, true, ctx_src, ctx_dft), "make_ctx_pair_fit_graph");
+        const bool pair_ok = make_ctx_pair(model, true, ctx_src, ctx_dft) && ctx_src && ctx_dft;
+        check(pair_ok, "make_ctx_pair_fit_graph");
+        if (!pair_ok) {
+            return 1;
+        }
         check(seed_seq(*ctx_dft, 0, prior), "seed_seq_fit_graph");
 
         std::vector<llama_token> toks0, toks1;

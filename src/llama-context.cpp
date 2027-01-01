@@ -2594,8 +2594,25 @@ int32_t llama_context::process_mtp_unroll(
             if (empty_idx < mtp_unroll_cache.size()) {
                 slot_idx = empty_idx;
             } else if (mtp_unroll_cache.size() < MTP_UNROLL_CACHE_CAP) {
-                mtp_unroll_cache.push_back(mtp_unroll_cache_create_slot());
-                slot_idx = mtp_unroll_cache.size() - 1;
+                try {
+                    mtp_unroll_cache.reserve(MTP_UNROLL_CACHE_CAP);
+                    auto new_slot = mtp_unroll_cache_create_slot();
+                    if (!new_slot.res || !new_slot.sched) {
+                        LLAMA_LOG_ERROR("%s: failed to allocate MTP unroll cache slot\n", __func__);
+                        cleanup_applied();
+                        return -2;
+                    }
+                    mtp_unroll_cache.push_back(std::move(new_slot));
+                    slot_idx = mtp_unroll_cache.size() - 1;
+                } catch (const std::exception & err) {
+                    LLAMA_LOG_ERROR("%s: failed to allocate MTP unroll cache slot: %s\n", __func__, err.what());
+                    cleanup_applied();
+                    return -2;
+                } catch (...) {
+                    LLAMA_LOG_ERROR("%s: failed to allocate MTP unroll cache slot: unknown exception\n", __func__);
+                    cleanup_applied();
+                    return -2;
+                }
             } else {
                 // Evict the least-recently-used slot and reuse its allocated child scheduler.
                 slot_idx = 0;
@@ -2611,8 +2628,19 @@ int32_t llama_context::process_mtp_unroll(
         res          = slot.res.get();
         active_sched = slot.sched.get();
 
-        auto gparams = graph_params(res, ubatch, mctx_hyb, LLM_GRAPH_TYPE_DECODER_MTP, active_sched);
-        gparams.mtp_unroll = { n_steps, n_seq, equal_keep ? n_keep_seq[0] : 0u, n_step0_tok, n_keep_seq };
+        llm_graph_params gparams;
+        try {
+            gparams = graph_params(res, ubatch, mctx_hyb, LLM_GRAPH_TYPE_DECODER_MTP, active_sched);
+            gparams.mtp_unroll = { n_steps, n_seq, equal_keep ? n_keep_seq[0] : 0u, n_step0_tok, n_keep_seq };
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: failed to prepare MTP unroll graph params: %s\n", __func__, err.what());
+            cleanup_applied();
+            return -2;
+        } catch (...) {
+            LLAMA_LOG_ERROR("%s: failed to prepare MTP unroll graph params: unknown exception\n", __func__);
+            cleanup_applied();
+            return -2;
+        }
 
         if (slot.n_steps == key_steps && slot.n_keep == key_keep &&
                 res->can_reuse(gparams) && ggml_backend_sched_can_reuse(active_sched)) {
@@ -3889,7 +3917,9 @@ llama_context::mtp_unroll_cache_slot llama_context::mtp_unroll_cache_create_slot
             draft_max_nodes,
             sched_params_cur.parallel,
             sched_params_cur.op_offload);
-    GGML_ASSERT(child_sched != nullptr);
+    if (child_sched == nullptr) {
+        throw std::bad_alloc();
+    }
 
     slot.sched.reset(child_sched);
 
