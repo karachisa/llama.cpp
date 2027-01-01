@@ -73,11 +73,15 @@ struct test_mul_mat : public test_case {
     const bool weights; // a in a weights buffer (CUDA with PDL reads weights early)
     const int scale_gran; // weight scale granularity: 0=default, 1=per-tensor, 2=per-output-channel
     const bool scale_view;
+    const size_t offset_b; // optional byte offset of a b view (e.g. +4B unaligned src1 fallback)
 
     std::string vars() override {
         std::string s = VARS_TO_STR16(type_a, type_b, m, n, k, bs, nr, per, k_v, o, src_overlap, m_v, pad, offset_a, scale_gran, scale_view);
         if (weights) {
             s += ",weights=1";
+        }
+        if (offset_b != 0) {
+            s += "," + VAR_TO_STR(offset_b);
         }
         return s;
     }
@@ -114,8 +118,8 @@ struct test_mul_mat : public test_case {
             std::array<int64_t, 2> bs = {10, 10},
             std::array<int64_t, 2> nr = {2, 2},
             std::array<int64_t, 4> per = {0, 1, 2, 3},
-            int64_t k_v = 0, uint32_t o = 1, bool src_overlap = false, int64_t m_v = 0, int64_t pad = 0, size_t offset_a = 0, bool weights = false, int scale_gran = 0, bool scale_view = false)
-        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), per(per), k_v(k_v), o(o), src_overlap(src_overlap), m_v(m_v), pad(pad), offset_a(offset_a), weights(weights), scale_gran(scale_gran), scale_view(scale_view) {}
+            int64_t k_v = 0, uint32_t o = 1, bool src_overlap = false, int64_t m_v = 0, int64_t pad = 0, size_t offset_a = 0, bool weights = false, int scale_gran = 0, bool scale_view = false, size_t offset_b = 0)
+        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), per(per), k_v(k_v), o(o), src_overlap(src_overlap), m_v(m_v), pad(pad), offset_a(offset_a), weights(weights), scale_gran(scale_gran), scale_view(scale_view), offset_b(offset_b) {}
 
     bool use_weight_context() override {
         return weights;
@@ -179,14 +183,29 @@ struct test_mul_mat : public test_case {
             const int64_t k_physical = k_v == 0 ? k : k_v;
             const int64_t m_physical = m_v == 0 ? m : m_v + (pad != 0);
             a = ggml_new_tensor_4d(ctx_a, type_a, k_physical, m_physical, bs[0], bs[1]);
-            b = ggml_new_tensor_4d(ctx, type_b, k_physical, n,          bs[0]*nr[0], bs[1]*nr[1]);
+            if (offset_b != 0) {
+                GGML_ASSERT(k_v == 0);
+                GGML_ASSERT(offset_b % ggml_type_size(type_b) == 0);
+                const size_t n_elem_b = (size_t) k_physical * n * bs[0] * nr[0] * bs[1] * nr[1];
+                const size_t extra_b  = offset_b / ggml_type_size(type_b);
+                ggml_tensor * b_base  = ggml_new_tensor_1d(ctx, type_b, (int64_t) (n_elem_b + extra_b));
+                ggml_set_name(b_base, "b_base");
+                const size_t nb1 = ggml_row_size(type_b, k_physical);
+                const size_t nb2 = nb1 * (size_t) n;
+                const size_t nb3 = nb2 * (size_t) (bs[0] * nr[0]);
+                b = ggml_view_4d(ctx, b_base, k_physical, n, bs[0]*nr[0], bs[1]*nr[1], nb1, nb2, nb3, offset_b);
+            } else {
+                b = ggml_new_tensor_4d(ctx, type_b, k_physical, n, bs[0]*nr[0], bs[1]*nr[1]);
+            }
 
             if (!ggml_is_quantized(type_a)) {
                 // with weights, a is not a param: the backends do not treat params as constant weights
                 if (bs[1] == 1 && nr[1] == 1 && !weights) {
                     ggml_set_param(a);
                 }
-                ggml_set_param(b);
+                if (offset_b == 0) {
+                    ggml_set_param(b);
+                }
             }
 
             if (k_v != 0) {
@@ -2201,6 +2220,19 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int64_t n : {1, 2, 3, 8}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 2048, {1, 1}, {1, 1}));
     }
+    // 2D Q8_0 MMA non-multiple-of-KS K=4128 (nb=129, 129%8==1), 4D broadcast, u2 odd-block/4D, and unaligned src1 (+4B) fallback
+    for (int64_t n : {2, 3, 4, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 4128, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 3, 4096, {2, 2}, {2, 2}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 3, 4128, {2, 2}, {2, 2}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, 3, 1056, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, 3, 2048, {2, 2}, {2, 2}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 3, 4096, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 0, false, sizeof(float)));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 3, 4128, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 0, false, sizeof(float)));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, 3, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 0, false, sizeof(float)));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 3,  512, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 0, false, sizeof(float)));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 9,  512, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 0, false, sizeof(float)));
 
 
     for (ggml_type type_a : base_types) {

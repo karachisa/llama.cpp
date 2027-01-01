@@ -4139,13 +4139,25 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
         res = dst->src[0] == op ? dst->src[1] : dst->src[0];
     }
 
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    auto mma_pipeline_ok = [&](const ggml_metal_pipeline_with_params & p) {
+        return p.pipeline != nullptr &&
+            ggml_metal_pipeline_thread_execution_width(p) == 32 &&
+            ggml_metal_pipeline_max_theads_per_threadgroup(p) >= p.nsg * 32 &&
+            p.smem <= props_dev->max_theadgroup_memory_size;
+    };
+
     auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, fuse_add);
-    if (fuse_add && !pipeline.pipeline) {
+    if (fuse_add && !mma_pipeline_ok(pipeline)) {
         fuse_add = false;
         n_fuse   = 1;
         dst      = op;
         res      = dst;
         pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, false);
+    }
+
+    if (!mma_pipeline_ok(pipeline)) {
+        return 0;
     }
 
     if (fuse_add) {
@@ -4941,7 +4953,9 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
-        return ggml_metal_op_mul_mat_mma(ctx, idx);
+        if (const int n_fuse = ggml_metal_op_mul_mat_mma(ctx, idx); n_fuse > 0) {
+            return n_fuse;
+        }
     }
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
@@ -4961,8 +4975,14 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
     // small-M large-K Q8_0 matrices at ne11 = 2..4: read each block once across ne11 tokens
     // while splitting K across 8 simdgroups and using 2 rows/TG to saturate all 40 GPU cores
+    const bool src0_q8_aligned_2b =
+        (((uintptr_t) op->src[0]->data) % 2) == 0 &&
+        (ne01 <= 1 || (nb01 % 2) == 0) &&
+        (ne02 <= 1 || (nb02 % 2) == 0) &&
+        (ne03 <= 1 || (nb03 % 2) == 0);
     if (op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32 &&
         !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
+        src0_q8_aligned_2b &&
         ne01 < 320 && ne00 >= 2048 && ne00 % 256 == 0 &&
         ne11 >= 2 && ne11 <= 4 &&
         ne12 <= INT16_MAX && r2 <= INT16_MAX && r3 <= INT16_MAX) {
@@ -5004,9 +5024,13 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
     // first try to use small-batch mat-mv kernels
     // these should be efficient for BS [2, ~8]
-    const bool src1_aligned_16 = (nb10 == sizeof(float)) && ((nb11 % 16) == 0) && ((nb12 % 16) == 0) && ((nb13 % 16) == 0) &&
-                                 (((uintptr_t) op->src[1]->data % 16) == 0);
-    if (op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
+    const bool src1_aligned_16 =
+        (nb10 == sizeof(float)) &&
+        (((uintptr_t) op->src[1]->data % 16) == 0) &&
+        (ne11 <= 1 || (nb11 % 16) == 0) &&
+        (ne12 <= 1 || (nb12 % 16) == 0) &&
+        (ne13 <= 1 || (nb13 % 16) == 0);
+    if (op->src[1]->type == GGML_TYPE_F32 && src1_aligned_16 && (ne00%128 == 0) &&
         (
          (
           (
@@ -5028,12 +5052,12 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
           (
            op->src[0]->type == GGML_TYPE_Q5_K ||
            op->src[0]->type == GGML_TYPE_Q6_K ||
-           false) && src1_aligned_16 && (ne11 >= 2 && ne11 <= 8)
+           false) && (ne11 >= 2 && ne11 <= 8)
          ) ||
          (
           (
            op->src[0]->type == GGML_TYPE_Q4_K ||
-           false) && src1_aligned_16 && (ne11 >= 3 && ne11 <= 8)
+           false) && (ne11 >= 3 && ne11 <= 8)
          ) ||
          (
           (
