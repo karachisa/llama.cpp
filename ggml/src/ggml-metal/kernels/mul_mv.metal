@@ -1151,7 +1151,7 @@ kernel void kernel_mul_mv_q8_0_f32_scale_silu(
                 sumq += qs[i] * yl[i];
             }
 
-            sumf[row] += sumq * ax[row][ib].d;
+            sumf[row] += sumq * mul_mv_q8_0_load_d(&ax[row][ib]);
         }
 
         yb += NSG * NQ * QK8_0;
@@ -1438,7 +1438,7 @@ kernel void kernel_mul_mv_q8_0_f32_mt_scale_silu(
 
         FOR_UNROLL (short row = 0; row < NR0; ++row) {
             device const int8_t * qs = ax[row][ib].qs + il * NQ;
-            const float d = (float) ax[row][ib].d;
+            const float d = mul_mv_q8_0_load_d(&ax[row][ib]);
             const float4 q0 = float4(qs[0], qs[1], qs[2], qs[3]);
             const float4 q1 = float4(qs[4], qs[5], qs[6], qs[7]);
 
@@ -1529,7 +1529,7 @@ kernel void kernel_mul_mv_q8_0_f32_sgr_hc_pre(
             device const int8_t * qs = ax[h][ib].qs + il * NQ;
             const float4 q0 = float4(qs[0], qs[1], qs[2], qs[3]);
             const float4 q1 = float4(qs[4], qs[5], qs[6], qs[7]);
-            sumf[h] += (dot(q0, y0) + dot(q1, y1)) * (float) ax[h][ib].d;
+            sumf[h] += (dot(q0, y0) + dot(q1, y1)) * mul_mv_q8_0_load_d(&ax[h][ib]);
         }
 
         yb += NQ * QK8_0;

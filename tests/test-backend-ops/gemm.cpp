@@ -2391,6 +2391,10 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  256, 4, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 0, false, sizeof(float)));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 4, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 0, false, sizeof(float)));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  256, 4, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 0, false, sizeof(float)));
+    // odd-offset Q8_0 src0 with 16B-aligned F32 src1 must bypass mul_mv_ext and use mul_mv_q8_0_load_d
+    for (int64_t n : {1, 4}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, n, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 257, 0, 1));
+    }
 
 
     for (ggml_type type_a : base_types) {
