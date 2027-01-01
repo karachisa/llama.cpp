@@ -3942,27 +3942,6 @@ int ggml_metal_op_pool_2d(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// the number of nodes from idx on that the fusion table fuses as pattern id into one dispatch, 1 if it fuses none
-static int ggml_metal_op_try_fusion(ggml_metal_op_t ctx, int idx, ggml_metal_fusion_id id) {
-    if (!ctx->use_fusion()) {
-        return 1;
-    }
-
-    int n = 1;
-    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
-    if (fusion == nullptr || ggml_metal_fusion_get_id(fusion) != id) {
-        return 1;
-    }
-
-    ctx->count_fusions(fusion);
-
-    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
-        GGML_LOG_DEBUG("%s: fuse: %s to %s, %d nodes\n", __func__, ggml_op_name(ctx->node(idx)->op), ggml_op_name(ctx->node(idx + n - 1)->op), n);
-    }
-
-    return n;
-}
-
 static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -4544,7 +4523,8 @@ static int ggml_metal_op_mul_mat_dsv4_hc_pre(ggml_metal_op_t ctx, int idx) {
         x->ne[1] == 4 && n_embd > 0 &&
         op->src[0]->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) &&
         op->src[1]->nb[0] == sizeof(float) &&
-        (ne11 != 4 || ((((uintptr_t) op->src[0]->data) % 2) == 0 && (op->src[0]->nb[1] % 2) == 0));
+        (((uintptr_t) op->src[0]->data) % 2) == 0 &&
+        (op->src[0]->nb[1] % 2) == 0;
 
     ggml_metal_pipeline_with_params pipeline = {};
     bool use_splith = false;

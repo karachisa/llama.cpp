@@ -2293,18 +2293,16 @@ kernel void kernel_mul_mv_q3_K_f32(
     kernel_mul_mv_q3_K_f32_impl<N_R0_Q3_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
-template<int nr0, typename args_t>
-void kernel_mul_mv_q4_K_f32_impl(
+template<int nr0, bool CHECK_BOUNDS, typename args_t>
+static inline void kernel_mul_mv_q4_K_f32_body(
         args_t args,
         device const char * src0,
         device const char * src1,
         device       char * dst,
-        threadgroup  char * shmem,
+        int first_row,
+        short row_lim,
         uint3  tgpig,
-        ushort tiisg,
-        ushort sgitg) {
-    const short NSG = FC_mul_mv_nsg;
-
+        ushort tiisg) {
     constexpr uint16_t kmask1 = 0x3f3f;
     constexpr uint16_t kmask2 = 0x0f0f;
     constexpr uint16_t kmask3 = 0xc0c0;
@@ -2316,17 +2314,8 @@ void kernel_mul_mv_q4_K_f32_impl(
 
     const int nb = args.ne00/QK_K;
 
-    const int r0 = tgpig.x;
     const int r1 = tgpig.y;
     const int im = tgpig.z;
-
-    const int first_row = (r0 * NSG + sgitg) * nr0;
-
-    if (first_row >= args.ne01) {
-        return;
-    }
-
-    const short row_lim = (short) min(nr0, args.ne01 - first_row);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
@@ -2379,7 +2368,7 @@ void kernel_mul_mv_q4_K_f32_impl(
         device const half     * dh = &x[ib].d;
 
         FOR_UNROLL (short row = 0; row < nr0; row++) {
-            if (row > 0 && row >= row_lim) {
+            if (CHECK_BOUNDS && row > 0 && row >= row_lim) {
                 break;
             }
             sc16[0] = sc[0] & kmask1;
@@ -2421,13 +2410,38 @@ void kernel_mul_mv_q4_K_f32_impl(
     device float * dst_f32 = (device float *) dst + (int64_t)im*args.ne0*args.ne1 + (int64_t)r1*args.ne0;
 
     FOR_UNROLL (short row = 0; row < nr0; ++row) {
-        if (row > 0 && row >= row_lim) {
+        if (CHECK_BOUNDS && row > 0 && row >= row_lim) {
             break;
         }
         float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        if (tiisg == 0 && first_row + row < args.ne0) {
             dst_f32[first_row + row] = sum_all;
         }
+    }
+}
+
+template<int nr0, typename args_t>
+void kernel_mul_mv_q4_K_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+    const int first_row = (tgpig.x * NSG + sgitg) * nr0;
+
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    if (first_row + nr0 <= args.ne01) {
+        kernel_mul_mv_q4_K_f32_body<nr0, false, args_t>(args, src0, src1, dst, first_row, nr0, tgpig, tiisg);
+    } else {
+        const short row_lim = (short) (args.ne01 - first_row);
+        kernel_mul_mv_q4_K_f32_body<nr0, true,  args_t>(args, src0, src1, dst, first_row, row_lim, tgpig, tiisg);
     }
 }
 
@@ -2444,33 +2458,21 @@ kernel void kernel_mul_mv_q4_K_f32(
     kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
-template<int nr0, short RG, typename args_t>
-void kernel_mul_mv_q5_K_f32_rg_impl(
+template<int nr0, short RG, bool CHECK_BOUNDS, typename args_t>
+static inline void kernel_mul_mv_q5_K_f32_rg_body(
         args_t args,
         device const char * src0,
         device const char * src1,
         device       char * dst,
-        threadgroup  char * shmem,
+        int first_row,
+        int r_base,
+        short row_lim,
         uint3  tgpig,
-        ushort tiisg,
-        ushort sgitg) {
-    const short NSG = FC_mul_mv_nsg;
-
+        ushort tiisg) {
     const int nb = args.ne00/QK_K;
 
-    const int r0 = tgpig.x;
     const int r1 = tgpig.y;
     const int im = tgpig.z;
-
-    const int sg_first_row = (r0 * NSG + sgitg) * RG * nr0;
-
-    if (sg_first_row >= args.ne01) {
-        return;
-    }
-
-    const int first_row = sg_first_row + ((tiisg%4)/(4/RG)) * nr0;
-    const short row_lim = (short) clamp(args.ne01 - first_row, 0, nr0);
-    const int r_base    = min(first_row, args.ne01 - 1);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
@@ -2525,7 +2527,7 @@ void kernel_mul_mv_q5_K_f32_rg_impl(
         };
 
         FOR_UNROLL (short row = 0; row < nr0; ++row) {
-            if (row >= row_lim) {
+            if (CHECK_BOUNDS && row >= row_lim) {
                 break;
             }
             const uint2 q1v = *(device const uint2 *) q1;
@@ -2597,6 +2599,34 @@ void kernel_mul_mv_q5_K_f32_rg_impl(
     }
 }
 
+template<int nr0, short RG, typename args_t>
+void kernel_mul_mv_q5_K_f32_rg_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+    const int sg_first_row = (tgpig.x * NSG + sgitg) * RG * nr0;
+
+    if (sg_first_row >= args.ne01) {
+        return;
+    }
+
+    const int first_row = sg_first_row + ((tiisg%4)/(4/RG)) * nr0;
+
+    if (sg_first_row + RG * nr0 <= args.ne01) {
+        kernel_mul_mv_q5_K_f32_rg_body<nr0, RG, false, args_t>(args, src0, src1, dst, first_row, first_row, nr0, tgpig, tiisg);
+    } else {
+        const short row_lim = (short) clamp(args.ne01 - first_row, 0, nr0);
+        const int   r_base  = min(first_row, args.ne01 - 1);
+        kernel_mul_mv_q5_K_f32_rg_body<nr0, RG, true,  args_t>(args, src0, src1, dst, first_row, r_base, row_lim, tgpig, tiisg);
+    }
+}
+
 template<int nr0, typename args_t>
 void kernel_mul_mv_q5_K_f32_impl(
         args_t args,
@@ -2623,31 +2653,20 @@ kernel void kernel_mul_mv_q5_K_f32(
     kernel_mul_mv_q5_K_f32_impl<N_R0_Q5_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
-template<int nr0, typename args_t>
-void kernel_mul_mv_q6_K_f32_impl(
+template<int nr0, bool CHECK_BOUNDS, typename args_t>
+static inline void kernel_mul_mv_q6_K_f32_body(
         args_t args,
         device const char * src0,
         device const char * src1,
         device       char * dst,
-        threadgroup  char * shmem,
+        int first_row,
+        short row_lim,
         uint3  tgpig,
-        ushort tiisg,
-        ushort sgitg) {
-    const short NSG = FC_mul_mv_nsg;
-
+        ushort tiisg) {
     const int nb = args.ne00/QK_K;
 
-    const int r0 = tgpig.x;
     const int r1 = tgpig.y;
     const int im = tgpig.z;
-
-    const int first_row = (r0 * NSG + sgitg) * nr0;
-
-    if (first_row >= args.ne01) {
-        return;
-    }
-
-    const short row_lim = (short) min(nr0, args.ne01 - first_row);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
@@ -2685,7 +2704,7 @@ void kernel_mul_mv_q6_K_f32_impl(
         const float4 y3 = y_f4[24];
 
         FOR_UNROLL (short row = 0; row < nr0; ++row) {
-            if (row > 0 && row >= row_lim) {
+            if (CHECK_BOUNDS && row > 0 && row >= row_lim) {
                 break;
             }
             device const uint16_t * q1_16 = (device const uint16_t *) q1;
@@ -2719,13 +2738,38 @@ void kernel_mul_mv_q6_K_f32_impl(
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     FOR_UNROLL (short row = 0; row < nr0; ++row) {
-        if (row > 0 && row >= row_lim) {
+        if (CHECK_BOUNDS && row > 0 && row >= row_lim) {
             break;
         }
         float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        if (tiisg == 0 && first_row + row < args.ne0) {
             dst_f32[first_row + row] = sum_all;
         }
+    }
+}
+
+template<int nr0, typename args_t>
+void kernel_mul_mv_q6_K_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+    const int first_row = (tgpig.x * NSG + sgitg) * nr0;
+
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    if (first_row + nr0 <= args.ne01) {
+        kernel_mul_mv_q6_K_f32_body<nr0, false, args_t>(args, src0, src1, dst, first_row, nr0, tgpig, tiisg);
+    } else {
+        const short row_lim = (short) (args.ne01 - first_row);
+        kernel_mul_mv_q6_K_f32_body<nr0, true,  args_t>(args, src0, src1, dst, first_row, row_lim, tgpig, tiisg);
     }
 }
 

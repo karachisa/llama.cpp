@@ -2206,12 +2206,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                const int nb      = ne00 / 32;
-                const int max_nsg = std::max(1, nb / 8);
-                // large K (ne00 >= 2048, max_nsg >= 8) with ne01 <= 512 underfills wide GPUs with
-                // 4-row sgr (<= 128 SGs total); split K across up to 8 simdgroups with nr0 = 2
-                const bool use_split_k_8 = (ne01 <= 512 && max_nsg >= 8);
-                if (!use_split_k_8 && (nb <= 16 || ne01 >= 512)) {
+                const int nb = ne00 / 32;
+                if (nb <= 16 || ne01 >= 512) {
                     // independent simdgroups, each owning 4 rows: zero threadgroup memory and zero barriers
                     suffix = "_sgr";
                     suffix_id = 3;
@@ -2220,7 +2216,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     smem = 0;
                 } else {
                     // small ne01 with large K: split K across simdgroups to fill all GPU cores
-                    nsg = use_split_k_8 ? std::min(8, max_nsg) : std::min(N_SG_Q8_0, max_nsg);
+                    const int max_nsg = std::max(1, nb / 8);
+                    nsg = (ne01 <= 384 && max_nsg >= 8) ? 8 : std::min(N_SG_Q8_0, max_nsg);
                     nr0 = N_R0_Q8_0;
                     smem = nsg > 1 ? 32*sizeof(float)*nr0 : 0;
                 }
