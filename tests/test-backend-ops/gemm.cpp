@@ -314,6 +314,66 @@ struct test_mul_mat_exact_bounds : public test_mul_mat {
     }
 };
 
+// Q6_K MUL_MAT with raw blocks exercising full int8 [-128, 127] sub-block scales and
+// extreme 6-bit quants (0 and 63) so |sc * (q - 32)| reaches 4096 (> FP16 exact integer range).
+struct test_mul_mat_q6_K_adv_scales : public test_mul_mat {
+    test_mul_mat_q6_K_adv_scales(int64_t m, int64_t n, int64_t k,
+            std::array<int64_t, 2> bs = {1, 1}, std::array<int64_t, 2> nr = {1, 1})
+        : test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, m, n, k, bs, nr) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",adv_scales=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        GGML_ASSERT(ggml_blck_size(GGML_TYPE_Q6_K) == 256);
+        GGML_ASSERT(ggml_type_size(GGML_TYPE_Q6_K) == 210);
+
+        constexpr size_t block_bytes = 210;
+        static constexpr int8_t adv_sc[16] = {
+            -128, 127, -127, 126, -96, 95, -64, 63,
+             -32,  31,  -16,  15,  -1,  0,   1, -128
+        };
+        static constexpr float adv_d[4] = { 0.002f, -0.003f, 0.0015f, -0.0025f };
+
+        std::mt19937 rng(20270101u);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                const size_t n_bytes  = ggml_nbytes(t);
+                const size_t n_blocks = n_bytes / block_bytes;
+                GGML_ASSERT(n_bytes == n_blocks * block_bytes);
+
+                std::vector<uint8_t> raw(n_bytes);
+                for (size_t ib = 0; ib < n_blocks; ++ib) {
+                    uint8_t * blk = raw.data() + ib * block_bytes;
+                    if ((ib & 7u) == 0u) {
+                        // Extreme quants: q=0 (q-32=-32) and q=63 (q-32=+31) interleaved
+                        for (size_t j = 0; j < 128; ++j) {
+                            blk[j] = (j & 1u) ? 0xFFu : 0x00u;
+                        }
+                        for (size_t j = 0; j < 64; ++j) {
+                            blk[128 + j] = (j & 1u) ? 0xFFu : 0x00u;
+                        }
+                    } else {
+                        for (size_t j = 0; j < 192; ++j) {
+                            blk[j] = (uint8_t) (rng() & 0xFFu);
+                        }
+                    }
+                    int8_t * sc = (int8_t *) (blk + 192);
+                    for (size_t s = 0; s < 16; ++s) {
+                        sc[s] = adv_sc[(s + ib) & 15u];
+                    }
+                    const ggml_fp16_t d = ggml_fp32_to_fp16(adv_d[ib & 3u]);
+                    std::memcpy(blk + 208, &d, sizeof(d));
+                }
+                ggml_backend_tensor_set(t, raw.data(), 0, n_bytes);
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+};
+
 // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_compute_type : public test_mul_mat {
     const ggml_type type_dst;
@@ -2289,6 +2349,40 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // Gate boundaries: K < 128, K % 4 != 0
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, 4,  124, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, 4, 2050, {1, 1}, {1, 1}));
+    // Q6_K K_step=128 MMA coverage: K=2048/2304, odd ne01=255/257, n=2..8 (nt=1/2 + ext boundary),
+    // small-K nsg halving, 4D broadcast, exact 16 KiB page bounds, +4B unaligned src1 fallback, and adversarial int8 scales
+    for (int64_t k : {2048, 2304}) {
+        for (int64_t m : {255, 256, 257}) {
+            for (int64_t n : {2, 3, 4, 5, 6, 8}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            }
+        }
+        for (int64_t m : {255, 257}) {
+            for (int64_t n : {4, 5, 6, 8}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, m, n, k, {2, 2}, {2, 2}));
+                test_cases.emplace_back(new test_mul_mat_exact_bounds(GGML_TYPE_Q6_K, GGML_TYPE_F32, m, n, k));
+                test_cases.emplace_back(new test_mul_mat_q6_K_adv_scales(m, n, k));
+            }
+        }
+        for (int64_t n : {4, 5, 6, 8}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 0, false, sizeof(float)));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 255, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 0, false, sizeof(float)));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_q6_K_adv_scales(257, 4, 2304, {2, 2}, {2, 2}));
+    test_cases.emplace_back(new test_mul_mat_q6_K_adv_scales(257, 8, 2304, {2, 2}, {2, 2}));
+    for (int64_t k : {256, 512}) {
+        for (int64_t m : {255, 257}) {
+            for (int64_t n : {4, 6, 8}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+    // Gate boundaries: ne01 == 63 (mma_gen), ne01 == 64 (k128 min), ne11 == 9 (rt == 2 mma_gen)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  63, 4, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  64, 4, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  64, 8, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 257, 9, 2048, {1, 1}, {1, 1}));
 
 
     for (ggml_type type_a : base_types) {

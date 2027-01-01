@@ -6595,6 +6595,22 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_F32, 256, 4, 2048, MUL_MAT_ADD_MM_RES, GGML_TYPE_F32, GGML_TYPE_F32, sizeof(float)));
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_F32,   1, 3, 2048, MUL_MAT_ADD_MM_RES, GGML_TYPE_F32, GGML_TYPE_F32, sizeof(float)));
+    // Q6_K K_step=128 MMA with MUL_MAT_ADD fusion (nt=1 for n<=5, nt=2 for n>=6, odd ne01, K=2048/2304, +4B unaligned src1 fallback)
+    for (int64_t n : {2, 3, 4, 5, 6, 8, 9}) {
+        for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q6_K, 256, n, 2048, mode));
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q6_K, 255, n, 2048, mode));
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q6_K, 257, n, 2304, mode));
+        }
+    }
+    for (int64_t n : {4, 8}) {
+        test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q6_K, 2048, n, 2048, MUL_MAT_ADD_B_INPLACE));
+        test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q6_K,  257, n, 2048, MUL_MAT_ADD_ROW));
+    }
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q6_K, 256, 4, 2048, MUL_MAT_ADD_MM_RES, GGML_TYPE_F32, GGML_TYPE_F32, sizeof(float)));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q6_K, 256, 8, 2048, MUL_MAT_ADD_MM_RES, GGML_TYPE_F32, GGML_TYPE_F32, sizeof(float)));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q6_K, 257, 5, 2304, MUL_MAT_ADD_MM_RES, GGML_TYPE_F32, GGML_TYPE_F32, sizeof(float)));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q6_K, 257, 6, 2304, MUL_MAT_ADD_MM_RES, GGML_TYPE_F32, GGML_TYPE_F32, sizeof(float)));
     // fusable ops after a mat-vec: every kind, with full and broadcast operands
     for (int64_t n : {1, 3, 5}) {
         for (bool broadcast : {false, true}) {
