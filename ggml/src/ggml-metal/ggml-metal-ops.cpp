@@ -4321,16 +4321,45 @@ static int ggml_metal_op_mul_mat_scale_silu(ggml_metal_op_t ctx, int idx) {
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
 
+    const bool not_transposed =
+        !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]);
+    const bool src0_aligned_2b =
+        op->src[0]->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) &&
+        ((uintptr_t) op->src[0]->data % 2) == 0 &&
+        (op->src[0]->nb[1] % 2) == 0 &&
+        (op->src[0]->nb[2] % 2) == 0 &&
+        (op->src[0]->nb[3] % 2) == 0;
+    const bool src1_aligned_16b =
+        op->src[1]->nb[0] == sizeof(float) &&
+        ((uintptr_t) op->src[1]->data % 16) == 0 &&
+        (op->src[1]->nb[1] % 16) == 0 &&
+        (op->src[1]->nb[2] % 16) == 0 &&
+        (op->src[1]->nb[3] % 16) == 0;
+    const bool src1_aligned_8b =
+        op->src[1]->nb[0] == sizeof(float) &&
+        ((uintptr_t) op->src[1]->data % 8) == 0 &&
+        (op->src[1]->nb[1] % 8) == 0 &&
+        (op->src[1]->nb[2] % 8) == 0 &&
+        (op->src[1]->nb[3] % 8) == 0;
+
+    const bool can_nq32_ck =
+        (ne11 == 1 || ne11 == 2) &&
+        not_transposed &&
+        src0_aligned_2b && src1_aligned_16b &&
+        ne00 >= 1024 && ne00 % 32 == 0 &&
+        ne01 <= 512;
+
     const bool use_pp1 = (ne11 == 1);
     const bool use_mt  = !use_pp1 && ne11 <= 4 &&
-        !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
+        not_transposed &&
         ne01 < 320 && ne00 >= 2048 && ne00 % 256 == 0;
     const bool use_mma = !use_pp1 && !use_mt &&
         props_dev->has_simdgroup_mm &&
+        src0_aligned_2b && src1_aligned_8b &&
         ggml_metal_op_mul_mat_use_mma(op) &&
         ggml_metal_mul_mv_mma_rt(op) == 1;
 
-    if (!use_pp1 && !use_mt && !use_mma) {
+    if (!can_nq32_ck && !use_pp1 && !use_mt && !use_mma) {
         return 0;
     }
 
@@ -4357,19 +4386,66 @@ static int ggml_metal_op_mul_mat_scale_silu(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    auto pipeline = use_mma
-        ? ggml_metal_library_get_pipeline_mul_mv_mma_scale_silu_auto(lib, op, write_scale)
-        : (use_pp1
-            ? ggml_metal_library_get_pipeline_mul_mv_q8_0_scale_silu(lib, op, write_scale)
-            : ggml_metal_library_get_pipeline_mul_mv_q8_0_mt_scale_silu(lib, op, write_scale));
+    const bool can_mma_ck = use_mma &&
+        ne11 >= 5 && ne11 <= 8 &&
+        not_transposed &&
+        src0_aligned_2b && src1_aligned_16b &&
+        ne00 >= 2048 && ne00 % 32 == 0 &&
+        ne01 <= 512;
 
-    if (!pipeline.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < pipeline.nsg * 32) {
+    ggml_metal_pipeline_with_params pipeline = {};
+    bool dispatch_mma    = false;
+    const char * variant = nullptr;
+
+    if (can_nq32_ck) {
+        auto p_ck = ggml_metal_library_get_pipeline_mul_mv_q8_0_nq32_ck_scale_silu(lib, op, write_scale);
+        if (p_ck.pipeline &&
+            ggml_metal_pipeline_thread_execution_width(p_ck) == 32 &&
+            ggml_metal_pipeline_max_theads_per_threadgroup(p_ck) >= p_ck.nsg * 32 &&
+            p_ck.smem <= props_dev->max_theadgroup_memory_size) {
+            pipeline = p_ck;
+            variant  = "nq32_ck_nr1";
+        }
+    }
+
+    if (!pipeline.pipeline && can_mma_ck) {
+        auto p_mma_ck = ggml_metal_library_get_pipeline_mul_mv_mma_scale_silu_ck(lib, op, 32, write_scale);
+        if (p_mma_ck.pipeline &&
+            ggml_metal_pipeline_thread_execution_width(p_mma_ck) == 32 &&
+            ggml_metal_pipeline_max_theads_per_threadgroup(p_mma_ck) >= 1024 &&
+            p_mma_ck.smem <= props_dev->max_theadgroup_memory_size) {
+            pipeline     = p_mma_ck;
+            dispatch_mma = true;
+            variant      = "mma_r8_ck_nsg32";
+        }
+    }
+
+    if (!pipeline.pipeline) {
+        if (use_mma) {
+            pipeline     = ggml_metal_library_get_pipeline_mul_mv_mma_scale_silu_auto(lib, op, write_scale);
+            dispatch_mma = true;
+            variant      = "mma";
+        } else if (use_pp1) {
+            pipeline = ggml_metal_library_get_pipeline_mul_mv_q8_0_scale_silu(lib, op, write_scale);
+            variant  = "pp1";
+        } else if (use_mt) {
+            pipeline = ggml_metal_library_get_pipeline_mul_mv_q8_0_mt_scale_silu(lib, op, write_scale);
+            variant  = "mt";
+        }
+    }
+
+    if (!pipeline.pipeline ||
+        ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < pipeline.nsg * 32 ||
+        pipeline.smem > props_dev->max_theadgroup_memory_size) {
         return 0;
     }
 
     ctx->count_fusions(fusion);
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
-        GGML_LOG_DEBUG("%s: fuse: %s to %s, %d nodes\n", __func__, ggml_op_name(ctx->node(idx)->op), ggml_op_name(ctx->node(idx + n_fuse - 1)->op), n_fuse);
+        GGML_LOG_DEBUG("%s: fuse: %s to %s, %d nodes (variant=%s, k=%lld, m=%lld, t=%lld, ne12=%lld, ws=%d, nsg=%d, smem=%zu)\n",
+                __func__, ggml_op_name(ctx->node(idx)->op), ggml_op_name(ctx->node(idx + n_fuse - 1)->op), n_fuse,
+                variant, (long long) ne00, (long long) ne01, (long long) ne11, (long long) op->src[1]->ne[2],
+                write_scale ? 1 : 0, pipeline.nsg, pipeline.smem);
     }
 
     GGML_TENSOR_LOCALS( int32_t, ne0_, op->src[0], ne);
@@ -4384,7 +4460,7 @@ static int ggml_metal_op_mul_mat_scale_silu(ggml_metal_op_t ctx, int idx) {
     const ggml_metal_buffer_id bid_lo = ggml_metal_get_buffer_id(silu);
     const ggml_metal_buffer_id bid_sc = write_scale ? ggml_metal_get_buffer_id(sc) : bid_lo;
 
-    if (use_mma) {
+    if (dispatch_mma) {
         ggml_metal_kargs_mul_mv_mma_scale_silu args = {
             /*.mv =*/ {
                 /*.ne00 =*/ ne0_0,

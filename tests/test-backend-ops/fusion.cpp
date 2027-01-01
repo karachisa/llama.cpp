@@ -1679,16 +1679,22 @@ struct test_hc_down_inject_scale_silu : public test_case {
     const bool      sc_output;
     const bool      sc_inplace;
     const bool      mm_multi_use;
+    const int64_t   ne02;
+    const int64_t   ne12;
+    const int64_t   x_off_floats;
+    const int64_t   x_stride_pad;
 
     std::vector<ggml_tensor *> verify;
 
     test_hc_down_inject_scale_silu(
             ggml_type wtype, int64_t k, int64_t m, int64_t lo_off, int64_t lo_ne0, int64_t n_tokens,
             float scale = 0.25f, float bias = 0.0f, bool sc_output = false, bool sc_inplace = false,
-            bool mm_multi_use = false)
+            bool mm_multi_use = false,
+            int64_t ne02 = 1, int64_t ne12 = 1, int64_t x_off_floats = 0, int64_t x_stride_pad = 0)
         : wtype(wtype), k(k), m(m), lo_off(lo_off), lo_ne0(lo_ne0), n_tokens(n_tokens),
           scale(scale), bias(bias), sc_output(sc_output), sc_inplace(sc_inplace),
-          mm_multi_use(mm_multi_use) {}
+          mm_multi_use(mm_multi_use),
+          ne02(ne02), ne12(ne12), x_off_floats(x_off_floats), x_stride_pad(x_stride_pad) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1696,7 +1702,14 @@ struct test_hc_down_inject_scale_silu : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR11(wtype, k, m, lo_off, lo_ne0, n_tokens, scale, bias, sc_output, sc_inplace, mm_multi_use);
+        std::string s = VARS_TO_STR11(wtype, k, m, lo_off, lo_ne0, n_tokens, scale, bias, sc_output, sc_inplace, mm_multi_use);
+        if (ne02 != 1 || ne12 != 1) {
+            s += "," + VAR_TO_STR(ne02) + "," + VAR_TO_STR(ne12);
+        }
+        if (x_off_floats != 0 || x_stride_pad != 0) {
+            s += "," + VAR_TO_STR(x_off_floats) + "," + VAR_TO_STR(x_stride_pad);
+        }
+        return s;
     }
 
     bool run_whole_graph() override { return true; }
@@ -1709,9 +1722,27 @@ struct test_hc_down_inject_scale_silu : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
 
-        ggml_tensor * w = ggml_new_tensor_2d(ctx, wtype, k, m);
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
+        ggml_tensor * w = (ne02 == 1)
+            ? ggml_new_tensor_2d(ctx, wtype, k, m)
+            : ggml_new_tensor_3d(ctx, wtype, k, m, ne02);
         ggml_set_name(w, "w");
+
+        ggml_tensor * x = nullptr;
+        if (x_off_floats == 0 && x_stride_pad == 0) {
+            x = (ne12 == 1)
+                ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens)
+                : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_tokens, ne12);
+        } else {
+            const int64_t row_elems = k + x_stride_pad;
+            ggml_tensor * x_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, x_off_floats + row_elems * n_tokens * ne12);
+            ggml_set_name(x_base, "x_base");
+            const size_t nb1 = (size_t) row_elems * sizeof(float);
+            const size_t nb2 = nb1 * (size_t) n_tokens;
+            x = ggml_view_3d(ctx, x_base, k, n_tokens, ne12, nb1, nb2, (size_t) x_off_floats * sizeof(float));
+            if (gf) {
+                ggml_build_forward_expand(gf, x);
+            }
+        }
         ggml_set_name(x, "x");
 
         ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
@@ -1732,7 +1763,9 @@ struct test_hc_down_inject_scale_silu : public test_case {
 
         const bool has_split = (lo_off != 0 || lo_ne0 != m);
         ggml_tensor * lo_in = has_split
-            ? ggml_view_2d(ctx, sc, lo_ne0, n_tokens, sc->nb[1], (size_t) lo_off * sizeof(float))
+            ? (ne12 == 1
+                ? ggml_view_2d(ctx, sc, lo_ne0, n_tokens, sc->nb[1], (size_t) lo_off * sizeof(float))
+                : ggml_view_3d(ctx, sc, lo_ne0, n_tokens, ne12, sc->nb[1], sc->nb[2], (size_t) lo_off * sizeof(float)))
             : sc;
         ggml_tensor * silu = ggml_silu(ctx, lo_in);
         ggml_set_name(silu, "silu");
@@ -1742,7 +1775,9 @@ struct test_hc_down_inject_scale_silu : public test_case {
         if (has_split) {
             const int64_t inj_off = (lo_off == 0) ? lo_ne0 : 0;
             const int64_t inj_ne0 = (lo_off == 0) ? (m - lo_ne0) : lo_off;
-            ggml_tensor * inj_view = ggml_view_2d(ctx, sc, inj_ne0, n_tokens, sc->nb[1], (size_t) inj_off * sizeof(float));
+            ggml_tensor * inj_view = (ne12 == 1)
+                ? ggml_view_2d(ctx, sc, inj_ne0, n_tokens, sc->nb[1], (size_t) inj_off * sizeof(float))
+                : ggml_view_3d(ctx, sc, inj_ne0, n_tokens, ne12, sc->nb[1], sc->nb[2], (size_t) inj_off * sizeof(float));
             ggml_tensor * inj_out  = ggml_cont(ctx, inj_view);
             ggml_set_name(inj_out, "inject");
             verify.push_back(inj_out);
@@ -5124,14 +5159,41 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
-    // M3-A Stage A1: MUL_MAT(Q8_0) + SCALE + [VIEW] + UNARY(SILU)
-    for (int64_t n_tokens : { 1, 2, 3, 4, 8, 9, 16, 32 }) {
-        // Qwen4 trunk split [8192, 260] -> lo [256] + inject [4]
+    // M3-A Stage A1 + Wave 2-B: MUL_MAT(Q8_0) + SCALE + [VIEW] + UNARY(SILU)
+    for (int64_t n_tokens : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32 }) {
+        // Qwen4 trunk split [8192, 260] -> lo [256] + inject [4] (write_scale=1)
         test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, 260, 0, 256, n_tokens));
-        // Qwen4 trunk head no-split [8192, 256]
+        // Qwen4 trunk head no-split [8192, 256] (write_scale=0)
         test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, 256, 0, 256, n_tokens));
     }
-    for (int64_t n_tokens : { 1, 3, 4, 8, 9 }) {
+    // Odd M (259, 261) + write_scale={0, 1} across CONTIG_K (T=1,2 and T=5..8) and unchanged (T=3,4)
+    for (int64_t n_tokens : { 1, 2, 3, 4, 5, 6, 7, 8 }) {
+        for (int64_t m : { 259, 261 }) {
+            test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, m, 0, 256, n_tokens));
+            test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, m, 0, m,   n_tokens));
+        }
+    }
+    // Small-K (256, 512) and threshold-K (1024, 2048) coverage
+    for (int64_t n_tokens : { 1, 2, 5, 8 }) {
+        for (int64_t m : { 256, 259, 260, 261 }) {
+            test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 512, m, 0, 256, n_tokens));
+        }
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 1024, 260, 0, 256, n_tokens));
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 2048, 260, 0, 256, n_tokens));
+    }
+    // Multi-batch ne12 = 2 (tgpig.z broadcast r2=2 and distinct r2=1) across CONTIG_K paths
+    for (int64_t n_tokens : { 1, 2, 5, 8 }) {
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, 260, 0, 256, n_tokens, 0.25f, 0.0f, false, false, false, 1, 2));
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, 256, 0, 256, n_tokens, 0.25f, 0.0f, false, false, false, 2, 2));
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 2048, 259, 0, 256, n_tokens, 0.25f, 0.0f, false, false, false, 2, 2));
+    }
+    // Misaligned src1 view fallbacks (8-byte offset, 4-byte offset, non-16B row stride)
+    for (int64_t n_tokens : { 1, 2, 5, 8 }) {
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, 260, 0, 256, n_tokens, 0.25f, 0.0f, false, false, false, 1, 1, 2, 0));
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, 260, 0, 256, n_tokens, 0.25f, 0.0f, false, false, false, 1, 1, 1, 0));
+        test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 8192, 260, 0, 256, n_tokens, 0.25f, 0.0f, false, false, false, 1, 1, 0, 1));
+    }
+    for (int64_t n_tokens : { 1, 2, 3, 4, 5, 8, 9 }) {
         // Small-K (sgr at pp1, MMA at pp2..8) + non-zero lo_off
         test_cases.emplace_back(new test_hc_down_inject_scale_silu(GGML_TYPE_Q8_0, 256, 260, 4, 256, n_tokens, 0.5f));
         // sc OUTPUT flag (forces write_scale=true even without split)

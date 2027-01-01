@@ -669,6 +669,99 @@ template [[host_name("kernel_mul_mv_mma_q8_0_f32_scale_silu_nt1_rt1")]] kernel m
 template [[host_name("kernel_mul_mv_mma_q8_0_f32_scale_silu_nt2_rt1")]] kernel mul_mv_mma_scale_silu_t kernel_mul_mv_mma_q8_0_f32_scale_silu<2>;
 template [[host_name("kernel_mul_mv_mma_q8_0_f32_scale_silu_nt4_rt1")]] kernel mul_mv_mma_scale_silu_t kernel_mul_mv_mma_q8_0_f32_scale_silu<4>;
 
+// Fused few-row MMA (NT = 1, RT = 1, ne11 in 5..8) for Q8_0 + SCALE + [VIEW] + SILU:
+// contiguous K slices per simdgroup (nsg = 32, 8 KiB shmem) with full tgpig.z batch support
+[[host_name("kernel_mul_mv_mma_q8_0_f32_scale_silu_ck_nt1_rt1")]]
+kernel void kernel_mul_mv_mma_q8_0_f32_scale_silu_ck_nt1_rt1(
+        constant ggml_metal_kargs_mul_mv_mma_scale_silu & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst_lo,
+        device       char * dst_sc,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    using Q = mul_mv_mma_q8_0;
+
+    const short NSG = FC_mul_mv_mma_nsg;
+
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<1, 1>(args.mv, tgpig, tiisg);
+
+    device const ushort * x = (device const ushort *) mul_mv_mma_src0_row(tile, args.mv, src0, 0) + Q::a_off(tile.fn);
+
+    device const float2 * y[2];
+    FOR_UNROLL (short e = 0; e < 2; ++e) {
+        y[e] = (device const float2 *) (mul_mv_mma_src1_row(tile, args.mv, src1, 0, e) + Q::b_off(tile.fm));
+    }
+
+    const int nb = FC_mul_mv_mma_ne00 / Q::qk;
+    constexpr short us_blk = sizeof(typename Q::block) / 2;
+
+    const int per_sg   = (nb + NSG - 1) / NSG;
+    const int ib_start = (int) sgitg * per_sg;
+    const int ib_end   = min(nb, ((int) sgitg + 1) * per_sg);
+
+    float acc[2] = { 0.0f, 0.0f };
+
+    for (int ib = ib_start; ib < ib_end; ++ib) {
+        float2 b0[2], b1[2];
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            b0[e] = y[e][ib * (Q::qk / 2)];
+            b1[e] = y[e][ib * (Q::qk / 2) + Q::b1];
+        }
+
+        device const ushort * qs = x + ib * us_blk;
+        const typename Q::quants qc = Q::prep(Q::load(qs));
+        const float dc = as_type<half>(*(qs - Q::a_off(tile.fn)));
+
+        simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        FOR_UNROLL (short s = 0; s < 4; ++s) {
+            simdgroup_float8x8 mb;
+            const float2 v0 = Q::b1_step(s) ? b1[0] : b0[0];
+            const float2 v1 = Q::b1_step(s) ? b1[1] : b0[1];
+            mb.thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
+            mb.thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+
+            const half2 h = Q::frag(qc, s);
+            simdgroup_half8x8 ma;
+            ma.thread_elements()[0] = h.x;
+            ma.thread_elements()[1] = h.y;
+
+            simdgroup_multiply_accumulate(mp, ma, mb, mp);
+        }
+
+        acc[0] = fma(dc, mp.thread_elements()[0], acc[0]);
+        acc[1] = fma(dc, mp.thread_elements()[1], acc[1]);
+    }
+
+    constexpr short ROW_SLOTS = 64;
+    threadgroup float * red = (threadgroup float *) shmem;
+    const short slot = tile.fm * 8 + tile.fn;
+    red[sgitg * ROW_SLOTS + slot + 0] = acc[0];
+    red[sgitg * ROW_SLOTS + slot + 1] = acc[1];
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = (int) sgitg * 32 + (int) tiisg; idx < ROW_SLOTS; idx += (int) NSG * 32) {
+        float sum = 0.0f;
+        for (short sg = 0; sg < NSG; ++sg) {
+            sum += red[sg * ROW_SLOTS + idx];
+        }
+
+        const int r0 = tile.i01 + (idx >> 3);
+        const int r1 = tile.i11 + (idx & 7);
+
+        if (r0 < args.mv.ne01 && r1 < args.mv.ne11) {
+            const uint64_t off_lo = (uint64_t) tile.i1m * args.nb_lo2 + (uint64_t) r1 * args.nb_lo1;
+            const uint64_t off_sc = (uint64_t) tile.i1m * args.nb_sc2 + (uint64_t) r1 * args.nb_sc1;
+            helper_mma_store_scale_silu(
+                dst_lo, dst_sc, off_lo, off_sc,
+                r0, args.lo_off, args.lo_ne0, args.scale, sum, FC_mul_mv_mma_write_scale);
+        }
+    }
+}
+
 // Fused few-row MMA (NSG = 1, NT = 4, RT = 1, ne11 <= 8) for Q8_0 + [RESHAPE] + DSV4_HC_PRE(gated):
 // tile t in 0..3 maps 1-to-1 onto HC stream h = t for the 8 embedding indices tgpig.x * 8 + fm,
 // zero shmem, zero barriers, zero cross-lane shuffles
