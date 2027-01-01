@@ -397,6 +397,8 @@ if (GGML_METAL AND GGML_CPU AND NOT GGML_BACKEND_DL)
     target_include_directories(test-mtp-unroll-topk PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-mtp-unroll-var.cpp LABEL "main behavior" LINK ggml llama)
     target_include_directories(test-mtp-unroll-var PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-mtp-unroll-cache.cpp LABEL "main behavior backend" LINK ggml ggml-metal llama)
+    target_include_directories(test-mtp-unroll-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 if (BUILD_SHARED_LIBS)

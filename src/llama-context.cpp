@@ -454,6 +454,15 @@ llama_context::llama_context(
     }
 
     {
+        const char * LLAMA_MTP_UNROLL_CACHE_DISABLE = getenv("LLAMA_MTP_UNROLL_CACHE_DISABLE");
+        mtp_unroll_cache_disable = LLAMA_MTP_UNROLL_CACHE_DISABLE ? (atoi(LLAMA_MTP_UNROLL_CACHE_DISABLE) != 0) : mtp_unroll_cache_disable;
+
+        if (mtp_unroll_cache_disable) {
+            LLAMA_LOG_INFO("%s: MTP unroll draft graph cache disabled\n", __func__);
+        }
+    }
+
+    {
         const char * LLAMA_MOE_RANDOM_ROUTING = getenv("LLAMA_MOE_RANDOM_ROUTING");
         cparams.moe_random_routing = LLAMA_MOE_RANDOM_ROUTING ? (atoi(LLAMA_MOE_RANDOM_ROUTING) != 0) : false;
 
@@ -708,6 +717,9 @@ llama_context::~llama_context() {
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
 
+    // draft unroll child schedulers share the compute buffer pool of this scheduler and must be freed first
+    mtp_unroll_cache_clear();
+
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
 
@@ -886,6 +898,9 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
+    // destroy cached child schedulers before replacing parent sched
+    mtp_unroll_cache_clear();
+
     // a draft context becomes a child of its parent when its first scheduler is created
     llama_context * parent = sched == nullptr ? sched_shared_parent() : nullptr;
 
@@ -1046,6 +1061,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    mtp_unroll_cache_clear();
     gf_res_prev_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -1239,10 +1255,12 @@ void llama_context::sched_reserve() {
 
 void llama_context::synchronize() {
     if (!sched) {
+        sched_async_pending = false;
         return;
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    sched_async_pending = false;
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1342,6 +1360,7 @@ bool llama_context::memory_update(bool optimize) {
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
+        mtp_unroll_cache_clear();
         for (auto & res : gf_res_prev) {
             res->reset();
         }
@@ -2225,6 +2244,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (moe_cache) {
                 moe_cache->borrow_invalidate();
             }
+            mtp_unroll_cache_clear();
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
@@ -2532,43 +2552,154 @@ int32_t llama_context::process_mtp_unroll(
     this->n_outputs = n_seq;
     std::fill(output_ids.begin(), output_ids.end(), -1);
 
-    auto * res = get_gf_res_prev();
-    auto * gf  = res->get_gf();
+    const bool use_unroll_cache =
+        !graph_reuse_disable &&
+        !mtp_unroll_cache_disable &&
+        !sched_params_cur.parallel &&
+        model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+        n_seq == 1 &&
+        n_steps >= 2 &&
+        ubatch.token != nullptr;
 
-    auto gparams = graph_params(res, ubatch, mctx_hyb, LLM_GRAPH_TYPE_DECODER_MTP);
-    gparams.mtp_unroll = { n_steps, n_seq, equal_keep ? n_keep_seq[0] : 0u, n_step0_tok, n_keep_seq };
+    llm_graph_result * res = nullptr;
+    ggml_backend_sched_t active_sched = sched.get();
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
-        n_reused++;
-    } else {
-        gf_res_prev_active = nullptr;
-        res->reset();
-
-        ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
-
-        try {
-            gf = model.build_graph(gparams);
-        } catch (const std::exception & err) {
-            LLAMA_LOG_ERROR("%s: failed to build unrolled MTP graph: %s\n", __func__, err.what());
-            gf = nullptr;
+    if (use_unroll_cache) {
+        // Wait for any pending async work submitted on main `sched` before touching shared
+        // compute buffers or host input buffers via a cached child scheduler.
+        if (sched_async_pending || n_queued_tokens > 0) {
+            synchronize();
         }
 
-        if (!gf) {
-            cleanup_applied();
-            return -3;
-        }
+        const uint32_t key_keep  = n_keep_seq[0];
+        const uint32_t key_steps = n_steps;
+        const uint64_t tick      = ++mtp_unroll_cache_tick;
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
-            LLAMA_LOG_ERROR("%s: failed to allocate unrolled MTP graph\n", __func__);
-            if (moe_cache) {
-                moe_cache->borrow_invalidate();
+        size_t slot_idx  = mtp_unroll_cache.size();
+        size_t empty_idx = mtp_unroll_cache.size();
+        for (size_t i = 0; i < mtp_unroll_cache.size(); ++i) {
+            if (mtp_unroll_cache[i].n_steps == 0) {
+                if (empty_idx == mtp_unroll_cache.size()) {
+                    empty_idx = i;
+                }
+                continue;
             }
-            cleanup_applied();
-            return -2;
+            if (mtp_unroll_cache[i].n_keep == key_keep && mtp_unroll_cache[i].n_steps == key_steps) {
+                slot_idx = i;
+                break;
+            }
         }
 
-        gf_res_prev_active = res;
+        if (slot_idx == mtp_unroll_cache.size()) {
+            if (empty_idx < mtp_unroll_cache.size()) {
+                slot_idx = empty_idx;
+            } else if (mtp_unroll_cache.size() < MTP_UNROLL_CACHE_CAP) {
+                mtp_unroll_cache.push_back(mtp_unroll_cache_create_slot());
+                slot_idx = mtp_unroll_cache.size() - 1;
+            } else {
+                // Evict the least-recently-used slot and reuse its allocated child scheduler.
+                slot_idx = 0;
+                for (size_t i = 1; i < mtp_unroll_cache.size(); ++i) {
+                    if (mtp_unroll_cache[i].last_used < mtp_unroll_cache[slot_idx].last_used) {
+                        slot_idx = i;
+                    }
+                }
+            }
+        }
+
+        auto & slot = mtp_unroll_cache[slot_idx];
+        res          = slot.res.get();
+        active_sched = slot.sched.get();
+
+        auto gparams = graph_params(res, ubatch, mctx_hyb, LLM_GRAPH_TYPE_DECODER_MTP, active_sched);
+        gparams.mtp_unroll = { n_steps, n_seq, equal_keep ? n_keep_seq[0] : 0u, n_step0_tok, n_keep_seq };
+
+        if (slot.n_steps == key_steps && slot.n_keep == key_keep &&
+                res->can_reuse(gparams) && ggml_backend_sched_can_reuse(active_sched)) {
+            slot.last_used = tick;
+            n_reused++;
+            n_mtp_unroll_cache_hits++;
+        } else {
+            slot.n_keep    = 0;
+            slot.n_steps   = 0;
+            slot.last_used = 0;
+            res->reset();
+
+            ggml_backend_sched_reset(active_sched);
+            ggml_backend_sched_set_eval_callback(active_sched, cparams.cb_eval, cparams.cb_eval_user_data);
+
+            ggml_cgraph * gf = nullptr;
+            try {
+                gf = model.build_graph(gparams);
+            } catch (const std::exception & err) {
+                LLAMA_LOG_ERROR("%s: failed to build unrolled MTP graph: %s\n", __func__, err.what());
+                gf = nullptr;
+            }
+
+            if (!gf) {
+                res->reset();
+                ggml_backend_sched_reset(active_sched);
+                cleanup_applied();
+                return -3;
+            }
+
+            if (!ggml_backend_sched_alloc_graph(active_sched, gf)) {
+                LLAMA_LOG_ERROR("%s: failed to allocate unrolled MTP graph\n", __func__);
+                res->reset();
+                ggml_backend_sched_reset(active_sched);
+                if (moe_cache) {
+                    moe_cache->borrow_invalidate();
+                }
+                mtp_unroll_cache_clear();
+                cleanup_applied();
+                return -2;
+            }
+
+            slot.n_keep    = key_keep;
+            slot.n_steps   = key_steps;
+            slot.last_used = tick;
+            n_mtp_unroll_cache_misses++;
+        }
+    } else {
+        res = get_gf_res_prev();
+        auto * gf = res->get_gf();
+
+        auto gparams = graph_params(res, ubatch, mctx_hyb, LLM_GRAPH_TYPE_DECODER_MTP);
+        gparams.mtp_unroll = { n_steps, n_seq, equal_keep ? n_keep_seq[0] : 0u, n_step0_tok, n_keep_seq };
+
+        if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+            n_reused++;
+        } else {
+            gf_res_prev_active = nullptr;
+            res->reset();
+
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+            try {
+                gf = model.build_graph(gparams);
+            } catch (const std::exception & err) {
+                LLAMA_LOG_ERROR("%s: failed to build unrolled MTP graph: %s\n", __func__, err.what());
+                gf = nullptr;
+            }
+
+            if (!gf) {
+                cleanup_applied();
+                return -3;
+            }
+
+            if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                LLAMA_LOG_ERROR("%s: failed to allocate unrolled MTP graph\n", __func__);
+                if (moe_cache) {
+                    moe_cache->borrow_invalidate();
+                }
+                mtp_unroll_cache_clear();
+                cleanup_applied();
+                return -2;
+            }
+
+            gf_res_prev_active = res;
+        }
     }
 
     res->set_inputs(&ubatch);
@@ -2578,7 +2709,7 @@ int32_t llama_context::process_mtp_unroll(
     }
     n_queued_tokens += n_expected;
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const auto status = graph_compute_sched(active_sched, res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute unrolled MTP graph, status: %d\n", __func__, status);
         synchronize();
@@ -2612,7 +2743,7 @@ int32_t llama_context::process_mtp_unroll(
         state_src->ev_h_nextn_read_recorded = true;
     }
 
-    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_tok_ids);
+    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(active_sched, t_tok_ids);
     GGML_ASSERT(backend_res != nullptr);
     ggml_backend_tensor_get_async(backend_res, t_tok_ids, out.tok_ids, 0, n_out_tok * sizeof(llama_token));
 
@@ -3737,6 +3868,37 @@ llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
 
+void llama_context::mtp_unroll_cache_clear() {
+    mtp_unroll_cache.clear();
+}
+
+llama_context::mtp_unroll_cache_slot llama_context::mtp_unroll_cache_create_slot() {
+    GGML_ASSERT(sched != nullptr);
+
+    const size_t model_max_nodes = graph_max_nodes();
+    const size_t draft_max_nodes = std::min<size_t>(model_max_nodes, 1536);
+
+    mtp_unroll_cache_slot slot;
+    slot.res = std::make_unique<llm_graph_result>(model_max_nodes);
+
+    ggml_backend_sched_t child_sched = ggml_backend_sched_new_child(
+            sched.get(),
+            backend_ptrs.data(),
+            backend_buft.data(),
+            backend_ptrs.size(),
+            draft_max_nodes,
+            sched_params_cur.parallel,
+            sched_params_cur.op_offload);
+    GGML_ASSERT(child_sched != nullptr);
+
+    slot.sched.reset(child_sched);
+
+    ggml_backend_sched_set_copy_callback(slot.sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_realloc_callback(slot.sched.get(), sched_graph_realloc, this);
+
+    return slot;
+}
+
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
 static void ubatch_prepare_reserve(
               llama_ubatch                            & ubatch,
@@ -3807,6 +3969,7 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+    mtp_unroll_cache_clear();
     for (auto & res : gf_res_prev) {
         res->reset();
     }
@@ -3874,13 +4037,15 @@ llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const {
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   target_sched) const {
+    const ggml_backend_sched_t active_sched = target_sched != nullptr ? target_sched : sched.get();
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
-        /*.sched       =*/ sched.get(),
+        /*.sched       =*/ active_sched,
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
@@ -3895,7 +4060,7 @@ llm_graph_params llama_context::graph_params(
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.mtp_unroll  =*/ {},
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(active_sched),
         /*.res         =*/ res,
     };
 }
@@ -3922,6 +4087,13 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+    return graph_compute_sched(sched.get(), gf, batched);
+}
+
+ggml_status llama_context::graph_compute_sched(
+            ggml_backend_sched_t active_sched,
+            ggml_cgraph * gf,
+                   bool   batched) {
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -3943,17 +4115,21 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (active_sched == sched.get()) {
+        sched_async_pending = true;
+    }
+
+    auto status = ggml_backend_sched_graph_compute_async(active_sched, gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
     // stop polling while the other backends wrap up
-    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
+    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(active_sched) > 1) {
         pause_fn(tp);
     }
 
-    // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
+    // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(active_sched));
 
     return status;
 }
@@ -4051,8 +4227,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t target_sched) const {
+    const ggml_backend_sched_t active_sched = target_sched != nullptr ? target_sched : sched.get();
+    return [this, active_sched](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -4069,7 +4246,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(active_sched, cur, backend.get());
                         }
                     }
                 }
@@ -5204,6 +5381,7 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
+            mtp_unroll_cache_clear();
             gf_res_prev_active = nullptr;
             res->reset();
 

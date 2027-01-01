@@ -298,6 +298,11 @@ public:
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
+    // MTP unroll draft graph cache diagnostics
+    int32_t get_mtp_unroll_cache_hits()   const { return n_mtp_unroll_cache_hits; }
+    int32_t get_mtp_unroll_cache_misses() const { return n_mtp_unroll_cache_misses; }
+    size_t  get_mtp_unroll_cache_size()   const { return mtp_unroll_cache.size(); }
+
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
@@ -307,13 +312,28 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    struct mtp_unroll_cache_slot {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        uint32_t n_keep    = 0;
+        uint32_t n_steps   = 0;
+        uint64_t last_used = 0;
+    };
+
+    static constexpr size_t MTP_UNROLL_CACHE_CAP = 4;
+
+    void mtp_unroll_cache_clear();
+    mtp_unroll_cache_slot mtp_unroll_cache_create_slot();
+    ggml_status graph_compute_sched(ggml_backend_sched_t active_sched, ggml_cgraph * gf, bool batched);
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   target_sched = nullptr) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t target_sched = nullptr) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -449,6 +469,9 @@ private:
 
     bool sched_need_reserve = true;
 
+    // true when async work has been submitted on main `sched` since the last synchronize()
+    bool sched_async_pending = false;
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
@@ -498,6 +521,10 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // 4-slot draft multi-graph + child-scheduler cache for solo greedy MTP unroll
+    std::vector<mtp_unroll_cache_slot> mtp_unroll_cache;
+    uint64_t mtp_unroll_cache_tick = 0;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -536,6 +563,9 @@ private:
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
 
+    // env: LLAMA_MTP_UNROLL_CACHE_DISABLE
+    bool mtp_unroll_cache_disable = false;
+
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
 
@@ -552,4 +582,7 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    mutable int32_t n_mtp_unroll_cache_hits   = 0;
+    mutable int32_t n_mtp_unroll_cache_misses = 0;
 };

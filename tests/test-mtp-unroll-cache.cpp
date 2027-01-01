@@ -1,0 +1,1040 @@
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "llama.h"
+#include "llama-adapter.h"
+#include "llama-batch.h"
+#include "llama-context.h"
+#include "llama-graph.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-model.h"
+#include "llama-model-loader.h"
+#include "llama-vocab.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+static int g_fails = 0;
+
+static void check(bool cond, const char * name, const char * detail = nullptr) {
+    if (!cond) {
+        if (detail) {
+            fprintf(stderr, "[FAIL] %s: %s\n", name, detail);
+        } else {
+            fprintf(stderr, "[FAIL] %s\n", name);
+        }
+        g_fails++;
+    }
+}
+
+static bool env_set(const char * key, const char * val) {
+#if defined(_WIN32)
+    return _putenv_s(key, val) == 0;
+#else
+    return setenv(key, val, 1) == 0;
+#endif
+}
+
+static bool env_unset(const char * key) {
+#if defined(_WIN32)
+    return _putenv_s(key, "") == 0;
+#else
+    return unsetenv(key) == 0;
+#endif
+}
+
+// Synthetic input matching llm_graph_input_mtp_unroll::can_reuse() in src/models/qwen4exp.cpp.
+struct mock_mtp_unroll_input : public llm_graph_input_i {
+    struct step_inputs {
+        uint32_t n_tok = 0;
+        uint32_t n_new = 0;
+        uint32_t n_group = 0;
+        ggml_tensor * pos           = nullptr;
+        ggml_tensor * k_idxs        = nullptr;
+        ggml_tensor * v_idxs        = nullptr;
+        ggml_tensor * pool_cells    = nullptr;
+        ggml_tensor * pool_idxs     = nullptr;
+        ggml_tensor * pool_mask     = nullptr;
+        ggml_tensor * tail_idxs     = nullptr;
+        ggml_tensor * new_pool_idxs = nullptr;
+        ggml_tensor * new_pool_rep  = nullptr;
+        ggml_tensor * new_pool_pos  = nullptr;
+    };
+
+    const llama_memory_hybrid_idx_context * mctx_hyb = nullptr;
+    const llm_mtp_unroll_cfg cfg;
+    const uint32_t n_pos_per_embd  = 1;
+    const uint32_t n_pool          = 0;
+    const uint32_t n_kv            = 0;
+    const uint32_t kpool           = 0;
+    const uint32_t n_stream        = 0;
+    const bool     has_h_rows      = false;
+    const uint32_t n_ubatch_tokens = 0;
+
+    ggml_tensor * tokens  = nullptr;
+    ggml_tensor * h_rows  = nullptr;
+    ggml_tensor * out_ids = nullptr;
+    ggml_tensor * bias    = nullptr;
+    std::vector<step_inputs> steps;
+
+    mock_mtp_unroll_input(
+            const llama_memory_hybrid_idx_context * mctx_hyb,
+            const llm_mtp_unroll_cfg & cfg,
+            uint32_t n_pos_per_embd,
+            uint32_t n_pool,
+            uint32_t n_kv,
+            uint32_t kpool,
+            bool has_h_rows) :
+        mctx_hyb(mctx_hyb),
+        cfg(cfg),
+        n_pos_per_embd(n_pos_per_embd),
+        n_pool(n_pool),
+        n_kv(n_kv),
+        kpool(kpool),
+        n_stream(mctx_hyb->get_n_stream()),
+        has_h_rows(has_h_rows),
+        n_ubatch_tokens(cfg.total_tokens()) {
+        steps.resize(cfg.n_steps);
+    }
+
+    static uint32_t sel_group_tokens(const llama_cparams & cparams, uint32_t n_tok, uint32_t n_seq) {
+        if (!cparams.fused_kv_rows || n_seq == 0) {
+            return 1;
+        }
+        return std::max<uint32_t>(1, n_tok / n_seq);
+    }
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_ASSERT(mctx_hyb != nullptr && ubatch != nullptr);
+        GGML_ASSERT(ubatch->token != nullptr);
+        GGML_ASSERT(ubatch->n_seqs_unq == cfg.n_seq);
+        GGML_ASSERT(ubatch->n_tokens == n_ubatch_tokens);
+
+        {
+            GGML_ASSERT(ggml_backend_buffer_is_host(tokens->buffer));
+            llama_token * dst = (llama_token *) tokens->data;
+            uint32_t dst_i = 0;
+            uint32_t u_off = 0;
+            for (uint32_t q = 0; q < cfg.n_seq; ++q) {
+                const uint32_t n_s0 = cfg.seq_keep(q) + 1;
+                for (uint32_t j = 0; j < n_s0; ++j) {
+                    dst[dst_i++] = ubatch->token[u_off + j];
+                }
+                u_off += cfg.seq_len(q);
+            }
+            GGML_ASSERT(dst_i == cfg.n_step0_tok && u_off == n_ubatch_tokens);
+        }
+
+        if (has_h_rows) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(h_rows->buffer));
+            GGML_ASSERT(ubatch->data != nullptr && ubatch->data->embd_state_row.size() == (size_t) ubatch->n_tokens);
+            int32_t * dst = (int32_t *) h_rows->data;
+            uint32_t dst_i = 0;
+            uint32_t u_off = 0;
+            for (uint32_t q = 0; q < cfg.n_seq; ++q) {
+                const uint32_t n_s0 = cfg.seq_keep(q) + 1;
+                for (uint32_t j = 0; j < n_s0; ++j) {
+                    dst[dst_i++] = ubatch->data->embd_state_row[u_off + j];
+                }
+                u_off += cfg.seq_len(q);
+            }
+            GGML_ASSERT(dst_i == cfg.n_step0_tok && u_off == n_ubatch_tokens);
+        }
+
+        {
+            GGML_ASSERT(ggml_backend_buffer_is_host(out_ids->buffer));
+            int32_t * dst = (int32_t *) out_ids->data;
+            uint32_t step0_off = 0;
+            for (uint32_t q = 0; q < cfg.n_seq; ++q) {
+                const uint32_t keep_q = cfg.seq_keep(q);
+                dst[q] = (int32_t) (step0_off + keep_q);
+                step0_off += keep_q + 1;
+            }
+            GGML_ASSERT(step0_off == cfg.n_step0_tok);
+        }
+
+        for (uint32_t s = 0; s < cfg.n_steps; ++s) {
+            auto & st = steps[s];
+            GGML_ASSERT(ggml_backend_buffer_is_host(st.pos->buffer));
+            int32_t * pdata = (int32_t *) st.pos->data;
+            if (s == 0) {
+                for (uint32_t d = 0; d < n_pos_per_embd; ++d) {
+                    uint32_t dst_i = 0;
+                    uint32_t u_off = 0;
+                    for (uint32_t q = 0; q < cfg.n_seq; ++q) {
+                        const uint32_t n_s0 = cfg.seq_keep(q) + 1;
+                        for (uint32_t j = 0; j < n_s0; ++j) {
+                            pdata[d * cfg.n_step0_tok + dst_i++] = ubatch->pos[d * ubatch->n_tokens + u_off + j];
+                        }
+                        u_off += cfg.seq_len(q);
+                    }
+                }
+            } else {
+                for (uint32_t d = 0; d < n_pos_per_embd; ++d) {
+                    uint32_t u_off = 0;
+                    for (uint32_t q = 0; q < cfg.n_seq; ++q) {
+                        const uint32_t t = cfg.seq_keep(q) + s;
+                        pdata[d * cfg.n_seq + q] = ubatch->pos[d * ubatch->n_tokens + u_off + t];
+                        u_off += cfg.seq_len(q);
+                    }
+                }
+            }
+
+            mctx_hyb->set_input_attn_idxs_step(s, st.k_idxs, st.v_idxs, ubatch);
+            mctx_hyb->set_input_kpool_step(
+                    s,
+                    st.pool_cells,
+                    st.pool_idxs,
+                    st.pool_mask,
+                    st.tail_idxs,
+                    st.new_pool_idxs,
+                    st.new_pool_rep,
+                    st.new_pool_pos,
+                    ubatch);
+        }
+
+        // Encode (seed_token, seed_pos, n_keep, n_steps, step) into per-step F32 logits bias
+        // so every cached/rebuilt run produces a deterministic, input-sensitive token sequence.
+        {
+            GGML_ASSERT(ggml_backend_buffer_is_host(bias->buffer));
+            const int64_t n_vocab = bias->ne[0];
+            float * bdata = (float *) bias->data;
+            std::fill(bdata, bdata + ggml_nelements(bias), 0.0f);
+
+            uint32_t u_off = 0;
+            for (uint32_t q = 0; q < cfg.n_seq; ++q) {
+                const uint32_t keep_q = cfg.seq_keep(q);
+                const llama_token seed_tok = ubatch->token[u_off + keep_q];
+                const llama_pos seed_pos   = ubatch->pos[u_off + keep_q];
+                for (uint32_t s = 0; s < cfg.n_steps; ++s) {
+                    const uint32_t target_id =
+                        (uint32_t) ((seed_tok + seed_pos * 3 + keep_q * 7 + s * 11 + q * 13) % n_vocab);
+                    bdata[(s * cfg.n_seq + q) * n_vocab + target_id] = 10.0f;
+                }
+                u_off += cfg.seq_len(q);
+            }
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        if (!params.mtp_unroll.enabled() || params.mtp_unroll != cfg) {
+            return false;
+        }
+        if (params.mctx == nullptr) {
+            return false;
+        }
+        const auto * m = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        if (m->get_idx() == nullptr || m->get_n_stream() != n_stream) {
+            return false;
+        }
+        const bool p_has_rows = params.ubatch.data && !params.ubatch.data->embd_state_row.empty();
+        if (p_has_rows != has_h_rows || params.ubatch.token == nullptr) {
+            return false;
+        }
+        if (n_kv != m->get_idx()->get_n_kv() || n_pool != m->get_n_kpool()) {
+            return false;
+        }
+        for (uint32_t s = 0; s < cfg.n_steps; ++s) {
+            if (steps[s].n_new != m->get_n_kpool_new_step(s)) {
+                return false;
+            }
+            const uint32_t g = sel_group_tokens(params.cparams, steps[s].n_tok, cfg.n_seq);
+            if (steps[s].n_group != g) {
+                return false;
+            }
+        }
+        mctx_hyb = m;
+        return true;
+    }
+};
+
+struct mock_graph_context : public llm_graph_context {
+    int32_t & norm_pin_mismatches;
+    int32_t & norm_pin_checks;
+    int32_t & last_unroll_nodes;
+    int32_t   extra_norm_nodes = 0;
+    int32_t   extra_chain_ops  = 0;
+
+    mock_graph_context(
+            const llm_graph_params & params,
+            int32_t & unroll_builds,
+            int32_t & norm_pin_mismatches,
+            int32_t & norm_pin_checks,
+            int32_t & last_unroll_nodes,
+            bool large_scratch,
+            int32_t extra_norm_nodes,
+            int32_t extra_chain_ops) :
+        llm_graph_context(params),
+        norm_pin_mismatches(norm_pin_mismatches),
+        norm_pin_checks(norm_pin_checks),
+        last_unroll_nodes(last_unroll_nodes),
+        extra_norm_nodes(extra_norm_nodes),
+        extra_chain_ops(extra_chain_ops) {
+        if (params.mtp_unroll.enabled()) {
+            unroll_builds++;
+            build_unrolled(params);
+            return;
+        }
+
+        // Minimal non-unrolled graph for reserve / process_ubatch / decode / pool growth tests.
+        auto inp = std::make_unique<llm_graph_input_embd>(hparams.n_embd_inp());
+        inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->tokens);
+        res->t_inp_tokens = inp->tokens;
+
+        ggml_tensor * cur = ggml_cast(ctx0, inp->tokens, GGML_TYPE_F32);
+        if (large_scratch) {
+            // Allocate a 16 MiB intermediate tensor to force shared pool reallocation (pool->gen++).
+            ggml_tensor * big = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1024, 4096);
+            big = ggml_scale(ctx0, big, 0.0f);
+            cur = ggml_add(ctx0, ggml_reshape_1d(ctx0, cur, n_tokens), ggml_view_1d(ctx0, big, 1, 0));
+        }
+
+        const int64_t n_vocab = model.vocab.n_tokens();
+        ggml_tensor * logits = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur, 1, 0), 1, 1),
+                ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab, std::max<int64_t>(1, n_outputs)));
+        ggml_set_output(logits);
+        res->t_logits = logits;
+        ggml_build_forward_expand(gf, logits);
+
+        if (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked) {
+            ggml_tensor * hn = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, ggml_view_1d(ctx0, cur, 1, 0), 1, 1),
+                    ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_nextn(), n_tokens));
+            res->t_h_nextn = hn;
+            ggml_build_forward_expand(gf, hn);
+        }
+
+        res->add_input(std::move(inp));
+    }
+
+    void build_unrolled(const llm_graph_params & params) {
+        const auto & ucfg = params.mtp_unroll;
+        const uint32_t n_steps     = ucfg.n_steps;
+        const uint32_t n_seq       = ucfg.n_seq;
+        const uint32_t n_step0_tok = ucfg.n_step0_tok;
+
+        const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
+        const auto * mctx_idx = mctx_hyb->get_idx();
+        const uint32_t kpool  = hparams.indexer_kpool;
+        const uint32_t n_pool = mctx_hyb->get_n_kpool();
+        const uint32_t n_kv   = mctx_idx->get_n_kv();
+        const bool has_h_rows = ubatch.data && !ubatch.data->embd_state_row.empty();
+
+        auto inp = std::make_unique<mock_mtp_unroll_input>(
+                mctx_hyb, ucfg, hparams.n_pos_per_embd(), n_pool, n_kv, kpool, has_h_rows);
+
+        inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_step0_tok);
+        ggml_set_input(inp->tokens);
+        ggml_build_forward_expand(gf, inp->tokens);
+
+        inp->h_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_step0_tok);
+        ggml_set_input(inp->h_rows);
+
+        inp->out_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seq);
+        ggml_set_input(inp->out_ids);
+        ggml_build_forward_expand(gf, inp->out_ids);
+
+        for (uint32_t s = 0; s < n_steps; ++s) {
+            auto & st = inp->steps[s];
+            st.n_tok   = (s == 0) ? n_step0_tok : n_seq;
+            st.n_new   = mctx_hyb->get_n_kpool_new_step(s);
+            st.n_group = mock_mtp_unroll_input::sel_group_tokens(cparams, st.n_tok, n_seq);
+
+            st.pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) st.n_tok * hparams.n_pos_per_embd());
+            ggml_set_input(st.pos);
+            ggml_build_forward_expand(gf, st.pos);
+
+            st.k_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, st.n_tok);
+            ggml_set_input(st.k_idxs);
+            ggml_build_forward_expand(gf, st.k_idxs);
+            st.v_idxs = st.k_idxs;
+
+            st.pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+            st.pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+            st.pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, st.n_tok);
+            st.tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, st.n_tok);
+            st.new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, st.n_new);
+            st.new_pool_rep  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, st.n_new);
+            st.new_pool_pos  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4 * (int64_t) st.n_new);
+
+            for (ggml_tensor * t : { st.pool_cells, st.pool_idxs, st.pool_mask, st.tail_idxs,
+                                     st.new_pool_idxs, st.new_pool_rep, st.new_pool_pos }) {
+                ggml_set_input(t);
+                ggml_build_forward_expand(gf, t);
+            }
+        }
+
+        const int64_t n_vocab = model.vocab.n_tokens();
+        inp->bias = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_vocab, n_seq, n_steps);
+        ggml_set_input(inp->bias);
+
+        // Read h_nextn_src rows to exercise the real cross-context device state read path.
+        ggml_tensor * prev_h = ggml_get_rows(ctx0, h_nextn_src, inp->h_rows);
+        ggml_tensor * h_zero = ggml_scale(ctx0, ggml_view_1d(ctx0, prev_h, 1, 0), 0.0f);
+
+        // Exercise cb(..., "norm", il) pinning on active_sched (regression guard for P0 #1).
+        const auto dev_layer1 = model.dev_layer(1);
+        auto probe_norm = [&](ggml_tensor * cur) {
+            cb(cur, "norm", 1);
+            if (ubatch.n_tokens < 32) {
+                ggml_backend_t b = ggml_backend_sched_get_tensor_backend(params.sched, cur);
+                norm_pin_checks++;
+                if (b == nullptr || ggml_backend_get_device(b) != dev_layer1) {
+                    norm_pin_mismatches++;
+                }
+            }
+        };
+
+        for (int32_t i = 0; i < extra_norm_nodes; ++i) {
+            h_zero = ggml_scale(ctx0, h_zero, 1.0f);
+            probe_norm(h_zero);
+        }
+
+        for (int32_t i = 0; i < extra_chain_ops; ++i) {
+            h_zero = ggml_scale(ctx0, h_zero, 1.0f);
+        }
+
+        ggml_tensor * packed = nullptr;
+        for (uint32_t s = 0; s < n_steps; ++s) {
+            ggml_tensor * logits_s = ggml_view_2d(ctx0, inp->bias, n_vocab, n_seq, inp->bias->nb[1], s * inp->bias->nb[2]);
+            logits_s = ggml_add(ctx0, logits_s, h_zero);
+            probe_norm(logits_s);
+            ggml_tensor * tok_2d = ggml_top_k(ctx0, logits_s, 1); // I32 [1, n_seq]
+            ggml_tensor * tok_col = ggml_reshape_2d(ctx0, tok_2d, n_seq, 1);
+            packed = packed ? ggml_concat(ctx0, packed, tok_col, 1) : tok_col;
+        }
+
+        res->add_input(std::move(inp));
+        res->t_mtp_tok_ids = packed; // I32 [n_seq, n_steps]
+        ggml_set_name(res->t_mtp_tok_ids, "mtp_unroll_tok_ids");
+        ggml_build_forward_expand(gf, res->t_mtp_tok_ids);
+        last_unroll_nodes = ggml_graph_n_nodes(gf);
+    }
+};
+
+struct dummy_qwen4_mtp_model : public llama_model_base {
+    mutable int32_t unroll_builds = 0;
+    mutable int32_t norm_pin_mismatches = 0;
+    mutable int32_t norm_pin_checks = 0;
+    mutable int32_t last_unroll_nodes = 0;
+    bool    large_scratch    = false;
+    bool    big_graph_cap    = false;
+    int32_t extra_norm_nodes = 0;
+    int32_t extra_chain_ops  = 0;
+    ggml_context_ptr dummy_tensor_ctx;
+
+    explicit dummy_qwen4_mtp_model(const llama_model_params & params, bool big_graph_cap = false) :
+        llama_model_base(params), big_graph_cap(big_graph_cap) {
+        arch = LLM_ARCH_QWEN4EXP;
+        auto & hp = hparams;
+        hp.n_layer_all            = 3;
+        hp.n_layer_nextn          = 1;
+        hp.n_embd                 = 32;
+        hp.dsv4_hc_mult           = 1;
+        hp.n_embd_head_k_full     = 16;
+        hp.n_embd_head_v_full     = 16;
+        hp.n_head_arr.fill(2);
+        hp.n_head_kv_arr.fill(1);
+        hp.indexer_head_size      = 16;
+        hp.indexer_kpool          = 4;
+        hp.indexer_kpool_row      = 2;
+        hp.indexer_kpool_by_order = true;
+        hp.indexer_top_k          = 16;
+        hp.dsv4_compress_ratios.fill(4);
+        hp.rope_type              = LLAMA_ROPE_TYPE_NONE;
+        hp.swa_type               = LLAMA_SWA_TYPE_NONE;
+        hp.n_swa                  = 0;
+        hp.n_ctx_train            = 256;
+        hp.causal_attn            = true;
+        hp.vocab_only             = false;
+
+        // Include GPU backend (Metal) if available so we exercise real Metal compute buffer pooling.
+        ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        if (gpu != nullptr) {
+            devices.push_back({ false, gpu });
+        }
+
+        // Load a minimal no_vocab metadata header in memory to set vocab.n_tokens() and dev_layer/dev_output.
+        gguf_context * meta = gguf_init_empty();
+        gguf_set_val_str(meta, "general.architecture", "qwen4exp");
+        gguf_set_val_str(meta, "tokenizer.ggml.model", "no_vocab");
+        gguf_set_val_u32(meta, "qwen4exp.vocab_size", 64);
+
+        std::vector<std::string> splits;
+        auto noop_set_tensor_data = [](ggml_tensor *, void *) {};
+        llama_model_loader ml(
+                meta, noop_set_tensor_data, nullptr, "", splits, nullptr,
+                LLAMA_LOAD_MODE_NONE, false, false, true, nullptr, nullptr);
+        vocab.load(ml, LLM_KV(LLM_ARCH_QWEN4EXP));
+        llama_model_base::load_tensors(ml);
+        gguf_free(meta);
+
+        if (big_graph_cap) {
+            ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
+            dummy_tensor_ctx.reset(ggml_init(ip));
+            ggml_tensor * t = ggml_new_tensor_1d(dummy_tensor_ctx.get(), GGML_TYPE_F32, 1);
+            tensors_by_name.emplace_back("dummy", t);
+        }
+    }
+
+    ~dummy_qwen4_mtp_model() override {
+        tensors_by_name.clear();
+    }
+
+    uint32_t graph_nodes_per_tensor() const override {
+        return big_graph_cap ? 4096u : 8u;
+    }
+
+    void load_stats  (llama_model_loader &) override {}
+    void load_hparams(llama_model_loader &) override {}
+    void load_vocab  (llama_model_loader &) override {}
+    void load_arch_hparams(llama_model_loader &) override {}
+    void load_arch_tensors(llama_model_loader &) override {}
+
+    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override {
+        auto filter_attn = [](int32_t il) { return il == 1; };
+        auto filter_recr = [](int32_t)    { return false; };
+        auto filter_idx  = [](int32_t il) { return il == 1; };
+
+        return new llama_memory_hybrid_idx(
+                *this,
+                /* no_alloc   */ true,
+                /* type_k     */ params.type_k,
+                /* type_v     */ params.type_v,
+                /* v_trans    */ !cparams.flash_attn,
+                /* kv_size    */ cparams.n_ctx_seq,
+                /* n_swa      */ 0,
+                /* swa_type   */ LLAMA_SWA_TYPE_NONE,
+                /* type_r     */ GGML_TYPE_F32,
+                /* type_s     */ GGML_TYPE_F32,
+                /* rs_size    */ std::max<uint32_t>(1, cparams.n_seq_max),
+                /* n_seq_max  */ cparams.n_seq_max,
+                /* n_rs_seq   */ 0,
+                /* rs_replay  */ false,
+                /* offload    */ cparams.offload_kqv,
+                /* unified    */ cparams.kv_unified,
+                filter_attn,
+                filter_recr,
+                filter_idx);
+    }
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override {
+        return std::make_unique<mock_graph_context>(
+                params,
+                unroll_builds,
+                norm_pin_mismatches,
+                norm_pin_checks,
+                last_unroll_nodes,
+                large_scratch,
+                extra_norm_nodes,
+                extra_chain_ops);
+    }
+};
+
+static bool seed_seq(llama_context & ctx, llama_seq_id seq_id, uint32_t count) {
+    llama_memory_t mem = ctx.get_memory();
+    const auto & vocab = ctx.get_model().vocab;
+    llama_batch_ext batch(count, 0, 0, (llama_seq_id) ctx.n_seq_max(), mem, 64, 1);
+    for (uint32_t i = 0; i < count; ++i) {
+        const int32_t idx = batch.add_token(seq_id);
+        batch.set_token_id(idx, (llama_token) (10 + i));
+        llama_pos pos[4] = { (llama_pos) i, 0, 0, 0 };
+        batch.set_token_pos(idx, pos);
+        batch.set_output(idx, i + 1 == count);
+    }
+    llama_batch_allocr balloc(1, false);
+    if (!balloc.init(batch, vocab, false)) {
+        return false;
+    }
+    auto mctx = mem->init_batch(balloc, ctx.n_ubatch(), false);
+    if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS || !mctx->apply()) {
+        return false;
+    }
+    while (mctx->next()) {
+    }
+    return true;
+}
+
+static bool run_unroll_round(
+        llama_context & ctx,
+        const std::vector<llama_seq_id> & seq_ids,
+        const std::vector<uint32_t> & n_keep_seq,
+        uint32_t n_steps,
+        llama_pos start_pos,
+        llama_token seed_tok,
+        std::vector<llama_token> & out_toks) {
+    const uint32_t n_seq = (uint32_t) seq_ids.size();
+    uint32_t n_total = 0;
+    uint32_t n_step0 = 0;
+    std::vector<int32_t> keep_i32(n_seq, 0);
+    for (uint32_t q = 0; q < n_seq; ++q) {
+        n_total += n_keep_seq[q] + n_steps;
+        n_step0 += n_keep_seq[q] + 1;
+        keep_i32[q] = (int32_t) n_keep_seq[q];
+    }
+
+    llama_batch_ext batch(n_total, 0, 0, (llama_seq_id) ctx.n_seq_max(), ctx.get_memory(), 64, 1);
+    for (uint32_t q = 0; q < n_seq; ++q) {
+        const uint32_t len_q = n_keep_seq[q] + n_steps;
+        for (uint32_t t = 0; t < len_q; ++t) {
+            const int32_t idx = batch.add_token(seq_ids[q]);
+            const llama_token tok_id = (t == n_keep_seq[q]) ? seed_tok : (llama_token) ((seed_tok + t + 1) % 64);
+            batch.set_token_id(idx, tok_id);
+            batch.set_token_state_row(idx, (int32_t) (t % 8));
+            llama_pos pos[4] = { start_pos + (llama_pos) t, 0, 0, 0 };
+            batch.set_token_pos(idx, pos);
+            batch.set_output(idx, t == n_keep_seq[q]);
+        }
+    }
+
+    llama_mtp_unroll_params params = {};
+    params.n_steps        = (int32_t) n_steps;
+    params.n_seq          = (int32_t) n_seq;
+    params.n_keep         = n_seq == 1 ? keep_i32[0] : 0;
+    params.n_step0_tok    = (int32_t) n_step0;
+    params.n_keep_per_seq = n_seq > 1 ? keep_i32.data() : nullptr;
+
+    out_toks.assign((size_t) n_steps * n_seq, LLAMA_TOKEN_NULL);
+    llama_mtp_unroll_out out = { out_toks.data() };
+
+    const int32_t rc = ctx.process_mtp_unroll(batch, params, out);
+    if (rc != 0) {
+        fprintf(stderr, "process_mtp_unroll failed with rc=%d\n", rc);
+        return false;
+    }
+
+    for (llama_seq_id sid : seq_ids) {
+        if (!ctx.get_memory()->seq_rm(sid, start_pos, -1)) {
+            fprintf(stderr, "seq_rm rollback failed for seq %d\n", sid);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool run_non_unroll_ubatch(
+        llama_context & ctx,
+        llama_seq_id seq_id,
+        llama_pos pos0,
+        uint32_t n_tok = 1,
+        bool do_sync = true) {
+    llama_memory_t mem = ctx.get_memory();
+    const auto & vocab = ctx.get_model().vocab;
+    llama_batch_ext batch(n_tok, 0, 0, (llama_seq_id) ctx.n_seq_max(), mem, 64, 1);
+    for (uint32_t i = 0; i < n_tok; ++i) {
+        const int32_t idx = batch.add_token(seq_id);
+        batch.set_token_id(idx, (llama_token) (5 + i));
+        llama_pos pos[4] = { pos0 + (llama_pos) i, 0, 0, 0 };
+        batch.set_token_pos(idx, pos);
+        batch.set_output(idx, i + 1 == n_tok);
+    }
+
+    llama_batch_allocr balloc(1, false);
+    if (!balloc.init(batch, vocab, false)) {
+        return false;
+    }
+    auto mctx = mem->init_batch(balloc, ctx.n_ubatch(), false);
+    if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+        return false;
+    }
+    const llama_ubatch ubatch = mctx->get_ubatch();
+    ggml_status ret = GGML_STATUS_FAILED;
+    auto * res = ctx.process_ubatch(ubatch, LLM_GRAPH_TYPE_DECODER_MTP, mctx.get(), ret);
+    if (do_sync) {
+        ctx.synchronize();
+    }
+    if (!res || ret != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    while (mctx->next()) {
+    }
+    return mem->seq_rm(seq_id, pos0, -1);
+}
+
+static bool run_async_decode_no_output(llama_context & ctx, llama_seq_id seq_id, llama_pos pos0, uint32_t n_tok = 1) {
+    llama_memory_t mem = ctx.get_memory();
+    llama_batch_ext batch(n_tok, 0, 0, (llama_seq_id) ctx.n_seq_max(), mem, 64, 1);
+    for (uint32_t i = 0; i < n_tok; ++i) {
+        const int32_t idx = batch.add_token(seq_id);
+        batch.set_token_id(idx, (llama_token) (7 + i));
+        llama_pos pos[4] = { pos0 + (llama_pos) i, 0, 0, 0 };
+        batch.set_token_pos(idx, pos);
+        batch.set_output(idx, false);
+    }
+    if (ctx.decode(batch) != 0) {
+        return false;
+    }
+    return mem->seq_rm(seq_id, pos0, -1);
+}
+
+static bool make_ctx_pair(
+        dummy_qwen4_mtp_model & model,
+        bool share_compute_bufs,
+        std::unique_ptr<llama_context> & ctx_src,
+        std::unique_ptr<llama_context> & ctx_dft) {
+    llama_context_params p_src = llama_context_default_params();
+    p_src.n_ctx           = 256;
+    p_src.n_batch         = 64;
+    p_src.n_ubatch        = 64;
+    p_src.n_seq_max       = 2;
+    p_src.kv_unified      = true;
+    p_src.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    p_src.offload_kqv     = !model.devices.empty();
+    p_src.op_offload      = !model.devices.empty();
+    ctx_src = std::make_unique<llama_context>(model, p_src);
+    ctx_src->set_embeddings_nextn(true, false);
+    if (!ctx_src->set_embeddings_nextn_dev(true)) {
+        return false;
+    }
+
+    const int64_t n_embd_nextn = model.hparams.n_embd_nextn();
+    std::vector<float> rows((size_t) 8 * n_embd_nextn, 0.25f);
+    if (!ctx_src->set_h_nextn_rows(0, 8, rows.data())) {
+        return false;
+    }
+
+    llama_context_params p_dft = llama_context_default_params();
+    p_dft.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+    p_dft.n_ctx           = 256;
+    p_dft.n_batch         = 64;
+    p_dft.n_ubatch        = 64;
+    p_dft.n_seq_max       = 2;
+    p_dft.kv_unified      = true;
+    p_dft.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    p_dft.offload_kqv     = !model.devices.empty();
+    p_dft.op_offload      = !model.devices.empty();
+    p_dft.ctx_other       = share_compute_bufs ? ctx_src.get() : nullptr;
+    ctx_dft = std::make_unique<llama_context>(model, p_dft);
+    return ctx_dft->set_ctx_state_src(ctx_src.get());
+}
+
+int main() {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 999;
+
+    // 1. Reference sequence with LLAMA_MTP_UNROLL_CACHE_DISABLE=1.
+    const std::vector<uint32_t> keep_seq = { 0, 1, 2, 3, 1, 2, 0, 3 };
+    const uint32_t n_steps = 3;
+    const uint32_t prior   = 16;
+    std::vector<std::vector<llama_token>> ref_outputs;
+    {
+        check(env_set("LLAMA_MTP_UNROLL_CACHE_DISABLE", "1"), "setenv_disable");
+        dummy_qwen4_mtp_model model(mparams);
+        std::unique_ptr<llama_context> ctx_src, ctx_dft;
+        check(make_ctx_pair(model, true, ctx_src, ctx_dft), "make_ctx_pair_disabled");
+        check(seed_seq(*ctx_dft, 0, prior), "seed_seq_disabled");
+
+        for (size_t i = 0; i < keep_seq.size(); ++i) {
+            std::vector<llama_token> toks;
+            const bool ok = run_unroll_round(*ctx_dft, { 0 }, { keep_seq[i] }, n_steps,
+                    (llama_pos) prior, (llama_token) (20 + i), toks);
+            check(ok, "disabled_round_ok");
+            ref_outputs.push_back(std::move(toks));
+        }
+
+        check(ctx_dft->get_mtp_unroll_cache_hits() == 0, "disabled_hits_zero");
+        check(ctx_dft->get_mtp_unroll_cache_misses() == 0, "disabled_misses_zero");
+        check(ctx_dft->get_mtp_unroll_cache_size() == 0, "disabled_size_zero");
+        check(model.unroll_builds == (int32_t) keep_seq.size(), "disabled_rebuilds_all");
+
+        ctx_dft.reset();
+        ctx_src.reset();
+        check(env_unset("LLAMA_MTP_UNROLL_CACHE_DISABLE"), "unsetenv_disable");
+    }
+
+    // 2. Cache enabled (default): alternating n_keep, bit-exact parity, LRU eviction,
+    //    non-unroll non-growing reuse, pool->gen invalidation, graph_reserve clear, n_seq=2 bypass.
+    {
+        dummy_qwen4_mtp_model model(mparams);
+        std::unique_ptr<llama_context> ctx_src, ctx_dft;
+        check(make_ctx_pair(model, true, ctx_src, ctx_dft), "make_ctx_pair_enabled");
+        check(seed_seq(*ctx_dft, 0, prior), "seed_seq_enabled_0");
+        check(seed_seq(*ctx_dft, 1, prior), "seed_seq_enabled_1");
+
+        // 2a. Alternating 0,1,2,3,1,2,0,3 -> 4 misses, 4 hits, 0 rebuilds on repeats.
+        for (size_t i = 0; i < keep_seq.size(); ++i) {
+            std::vector<llama_token> toks;
+            const bool ok = run_unroll_round(*ctx_dft, { 0 }, { keep_seq[i] }, n_steps,
+                    (llama_pos) prior, (llama_token) (20 + i), toks);
+            check(ok, "cached_round_ok");
+            check(toks == ref_outputs[i], "cached_bit_exact_parity");
+        }
+        check(ctx_dft->get_mtp_unroll_cache_size() == 4, "cache_size_4");
+        check(ctx_dft->get_mtp_unroll_cache_misses() == 4, "cache_misses_4");
+        check(ctx_dft->get_mtp_unroll_cache_hits() == 4, "cache_hits_4");
+        check(model.unroll_builds == 4, "cache_zero_rebuilds_on_repeat");
+
+        // 2b. LRU eviction at cap=4: order after {0,1,2,3,1,2,0,3} is oldest [1,2,0,3] newest.
+        {
+            std::vector<llama_token> toks;
+            check(run_unroll_round(*ctx_dft, { 0 }, { 4 }, n_steps, (llama_pos) prior, 30, toks), "lru_insert_4");
+            check(ctx_dft->get_mtp_unroll_cache_size() == 4, "lru_size_capped_4");
+            check(ctx_dft->get_mtp_unroll_cache_misses() == 5, "lru_miss_on_4");
+            check(model.unroll_builds == 5, "lru_build_on_4");
+
+            // 2, 0, 3 must still be resident and hit cleanly.
+            check(run_unroll_round(*ctx_dft, { 0 }, { 2 }, n_steps, (llama_pos) prior, 31, toks), "lru_hit_2");
+            check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 32, toks), "lru_hit_0");
+            check(run_unroll_round(*ctx_dft, { 0 }, { 3 }, n_steps, (llama_pos) prior, 33, toks), "lru_hit_3");
+            check(ctx_dft->get_mtp_unroll_cache_hits() == 7, "lru_hits_after_2_0_3");
+            check(model.unroll_builds == 5, "lru_no_rebuild_for_2_0_3");
+
+            // 1 was evicted and must miss once.
+            check(run_unroll_round(*ctx_dft, { 0 }, { 1 }, n_steps, (llama_pos) prior, 34, toks), "lru_miss_1");
+            check(ctx_dft->get_mtp_unroll_cache_misses() == 6, "lru_misses_after_1");
+            check(model.unroll_builds == 6, "lru_build_after_1");
+        }
+
+        // 2c. Non-unrolled graph on main sched WITHOUT growing pool keeps cached slots valid.
+        {
+            model.large_scratch = false;
+            check(run_non_unroll_ubatch(*ctx_dft, 0, (llama_pos) prior), "non_unroll_small_ok");
+            const int32_t builds_before = model.unroll_builds;
+            const int32_t hits_before   = ctx_dft->get_mtp_unroll_cache_hits();
+            std::vector<llama_token> toks0, toks3;
+            check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 26, toks0), "post_small_0_ok");
+            check(run_unroll_round(*ctx_dft, { 0 }, { 3 }, n_steps, (llama_pos) prior, 27, toks3), "post_small_3_ok");
+            check(toks0 == ref_outputs[6], "post_small_0_exact");
+            check(toks3 == ref_outputs[7], "post_small_3_exact");
+            check(ctx_dft->get_mtp_unroll_cache_hits() == hits_before + 2, "post_small_hits");
+            check(model.unroll_builds == builds_before, "post_small_zero_rebuilds");
+        }
+
+        // 2d. Larger non-unrolled graph on main sched reallocates pool (pool->gen++),
+        //     invalidating all cached child schedulers automatically without UAF.
+        {
+            auto sched_buf_total = [](llama_context & c) -> size_t {
+                ggml_backend_sched_t s = c.get_sched();
+                size_t total = 0;
+                for (int b = 0; b < ggml_backend_sched_get_n_backends(s); ++b) {
+                    total += ggml_backend_sched_get_buffer_size(s, ggml_backend_sched_get_backend(s, b));
+                }
+                return total;
+            };
+            const size_t buf_before = sched_buf_total(*ctx_dft);
+            model.large_scratch = true;
+            // Use n_tok=2 so main sched misses gf_res_prev and actually builds the 16 MiB graph.
+            check(run_non_unroll_ubatch(*ctx_dft, 0, (llama_pos) prior, 2), "non_unroll_grow_ok");
+            model.large_scratch = false;
+            const size_t buf_after = sched_buf_total(*ctx_dft);
+            check(buf_after > buf_before + 8 * 1024 * 1024, "pool_buffer_actually_grew");
+
+            const int32_t builds_before = model.unroll_builds;
+            const int32_t misses_before = ctx_dft->get_mtp_unroll_cache_misses();
+            const int32_t hits_before   = ctx_dft->get_mtp_unroll_cache_hits();
+            for (uint32_t k = 0; k < 4; ++k) {
+                std::vector<llama_token> toks;
+                check(run_unroll_round(*ctx_dft, { 0 }, { k }, n_steps, (llama_pos) prior, (llama_token) (20 + k), toks),
+                        "post_pool_gen_round_ok");
+                check(toks == ref_outputs[k], "post_pool_gen_exact");
+            }
+            check(model.unroll_builds == builds_before + 4, "post_pool_gen_rebuilt_all_4");
+            check(ctx_dft->get_mtp_unroll_cache_misses() == misses_before + 4, "post_pool_gen_misses_4");
+            check(ctx_dft->get_mtp_unroll_cache_hits() == hits_before, "post_pool_gen_no_stale_hit");
+        }
+
+        // 2e. graph_reserve() clears the cache explicitly.
+        {
+            auto mctx_full = ctx_dft->get_memory()->init_full();
+            check(ctx_dft->graph_reserve(4, 1, 1, mctx_full.get()) != nullptr, "graph_reserve_ok");
+            check(ctx_dft->get_mtp_unroll_cache_size() == 0, "graph_reserve_clears_cache");
+
+            const int32_t builds_before = model.unroll_builds;
+            std::vector<llama_token> toks;
+            check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 20, toks), "post_reserve_0_ok");
+            check(toks == ref_outputs[0], "post_reserve_0_exact");
+            check(ctx_dft->get_mtp_unroll_cache_size() == 1, "post_reserve_size_1");
+            check(model.unroll_builds == builds_before + 1, "post_reserve_rebuilt");
+        }
+
+        // 2f. Multi-sequence (n_seq=2) bypasses the solo greedy cache cleanly.
+        {
+            const int32_t hits_before   = ctx_dft->get_mtp_unroll_cache_hits();
+            const int32_t misses_before = ctx_dft->get_mtp_unroll_cache_misses();
+            const size_t  size_before   = ctx_dft->get_mtp_unroll_cache_size();
+            std::vector<llama_token> toks;
+            check(run_unroll_round(*ctx_dft, { 0, 1 }, { 1, 2 }, n_steps, (llama_pos) prior, 22, toks), "n_seq_2_ok");
+            check(ctx_dft->get_mtp_unroll_cache_hits() == hits_before, "n_seq_2_bypass_hits");
+            check(ctx_dft->get_mtp_unroll_cache_misses() == misses_before, "n_seq_2_bypass_misses");
+            check(ctx_dft->get_mtp_unroll_cache_size() == size_before, "n_seq_2_bypass_size");
+        }
+
+        // 2g. Repeated norm-pinned slot rebuilds/evictions must target active_sched only (P0 #1).
+        {
+            check(model.norm_pin_checks > 0, "norm_pin_checks_nonzero");
+            check(model.norm_pin_mismatches == 0, "norm_pin_on_active_sched");
+
+            // Ensure main sched stays un-reset while child slots rebuild >2000 distinct "norm" nodes
+            // (exceeding main sched hash_set capacity for max_nodes=1024).
+            check(run_non_unroll_ubatch(*ctx_dft, 0, (llama_pos) prior), "pre_norm_stress_main_ok");
+            model.extra_norm_nodes = 120;
+            for (int r = 0; r < 20; ++r) {
+                std::vector<llama_token> toks;
+                const uint32_t k = (uint32_t) (r % 5);
+                check(run_unroll_round(*ctx_dft, { 0 }, { k }, n_steps, (llama_pos) prior, (llama_token) (40 + (r % 10)), toks),
+                        "norm_stress_round_ok");
+            }
+            model.extra_norm_nodes = 0;
+            check(model.norm_pin_mismatches == 0, "norm_stress_no_pin_mismatch");
+        }
+
+        // 2h. Unsynchronized decode(..., output=false) and unsynchronized process_ubatch()
+        //     followed directly by cached process_mtp_unroll() must synchronize safely (P1 #1).
+        {
+            std::vector<llama_token> toks_prime, toks_after_decode, toks_after_ubatch;
+            check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 20, toks_prime), "sync_prime_0");
+            check(toks_prime == ref_outputs[0], "sync_prime_0_exact");
+
+            const int32_t hits_before = ctx_dft->get_mtp_unroll_cache_hits();
+            const int32_t builds_before = model.unroll_builds;
+            check(run_async_decode_no_output(*ctx_dft, 0, (llama_pos) prior, 2), "async_decode_no_output_ok");
+            check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 20, toks_after_decode),
+                    "post_async_decode_unroll_ok");
+            check(toks_after_decode == ref_outputs[0], "post_async_decode_unroll_exact");
+            check(ctx_dft->get_mtp_unroll_cache_hits() == hits_before + 1, "post_async_decode_cache_hit");
+            check(model.unroll_builds == builds_before, "post_async_decode_no_rebuild");
+
+            check(run_non_unroll_ubatch(*ctx_dft, 0, (llama_pos) prior, 1, /* do_sync */ false),
+                    "async_ubatch_no_sync_ok");
+            check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 20, toks_after_ubatch),
+                    "post_async_ubatch_unroll_ok");
+            check(toks_after_ubatch == ref_outputs[0], "post_async_ubatch_unroll_exact");
+            check(ctx_dft->get_mtp_unroll_cache_hits() == hits_before + 2, "post_async_ubatch_cache_hit");
+            check(model.unroll_builds == builds_before, "post_async_ubatch_no_rebuild");
+        }
+
+        // 2i. Varying n_steps (2 vs 3) at identical n_keep uses distinct cache slots.
+        {
+            std::vector<llama_token> toks_s3, toks_s2, toks_s2_hit, toks_s3_hit;
+            check(run_unroll_round(*ctx_dft, { 0 }, { 1 }, 3, (llama_pos) prior, 21, toks_s3), "var_steps_3_prime");
+            check(toks_s3 == ref_outputs[1], "var_steps_3_exact");
+
+            const int32_t misses_before = ctx_dft->get_mtp_unroll_cache_misses();
+            const int32_t hits_before   = ctx_dft->get_mtp_unroll_cache_hits();
+            const int32_t builds_before = model.unroll_builds;
+
+            check(run_unroll_round(*ctx_dft, { 0 }, { 1 }, 2, (llama_pos) prior, 21, toks_s2), "var_steps_2_miss");
+            check(toks_s2.size() == 2, "var_steps_2_len");
+            check(toks_s2[0] == toks_s3[0] && toks_s2[1] == toks_s3[1], "var_steps_2_exact_prefix");
+            check(ctx_dft->get_mtp_unroll_cache_misses() == misses_before + 1, "var_steps_2_missed");
+            check(model.unroll_builds == builds_before + 1, "var_steps_2_rebuilt");
+
+            check(run_unroll_round(*ctx_dft, { 0 }, { 1 }, 2, (llama_pos) prior, 21, toks_s2_hit), "var_steps_2_hit");
+            check(run_unroll_round(*ctx_dft, { 0 }, { 1 }, 3, (llama_pos) prior, 21, toks_s3_hit), "var_steps_3_hit");
+            check(toks_s2_hit == toks_s2, "var_steps_2_hit_exact");
+            check(toks_s3_hit == toks_s3, "var_steps_3_hit_exact");
+            check(ctx_dft->get_mtp_unroll_cache_hits() == hits_before + 2, "var_steps_both_hit");
+            check(model.unroll_builds == builds_before + 1, "var_steps_no_extra_rebuild");
+        }
+
+        // 2j. set_adapters_lora() and set_adapter_cvec() invalidate the cache via sched_reserve().
+        {
+            std::vector<llama_token> toks;
+            llama_adapter_lora dummy_lora(&model);
+            llama_adapter_lora * lora_ptr = &dummy_lora;
+            float lora_scale = 1.0f;
+
+            const int32_t builds_lora0 = model.unroll_builds;
+            const int32_t hits_lora0   = ctx_dft->get_mtp_unroll_cache_hits();
+            ctx_dft->set_adapters_lora(&lora_ptr, 1, &lora_scale);
+            check(run_unroll_round(*ctx_dft, { 0 }, { 1 }, n_steps, (llama_pos) prior, 21, toks), "post_lora_set_ok");
+            check(toks == ref_outputs[1], "post_lora_set_exact");
+            check(ctx_dft->get_mtp_unroll_cache_size() == 1, "post_lora_set_size_1");
+            check(ctx_dft->get_mtp_unroll_cache_hits() == hits_lora0, "post_lora_set_no_hit");
+            check(model.unroll_builds == builds_lora0 + 1, "post_lora_set_rebuilt");
+
+            ctx_dft->set_adapters_lora(nullptr, 0, nullptr);
+            check(run_unroll_round(*ctx_dft, { 0 }, { 1 }, n_steps, (llama_pos) prior, 21, toks), "post_lora_clear_ok");
+            check(toks == ref_outputs[1], "post_lora_clear_exact");
+            check(ctx_dft->get_mtp_unroll_cache_size() == 1, "post_lora_clear_size_1");
+            check(model.unroll_builds == builds_lora0 + 2, "post_lora_clear_rebuilt");
+
+            std::vector<float> cvec_data(model.hparams.n_embd, 0.0f);
+            const int32_t builds_cvec0 = model.unroll_builds;
+            const int32_t hits_cvec0   = ctx_dft->get_mtp_unroll_cache_hits();
+            check(ctx_dft->set_adapter_cvec(cvec_data.data(), cvec_data.size(), (int32_t) model.hparams.n_embd, 0, 1),
+                    "cvec_set_ok");
+            check(run_unroll_round(*ctx_dft, { 0 }, { 1 }, n_steps, (llama_pos) prior, 21, toks), "post_cvec_set_ok");
+            check(toks == ref_outputs[1], "post_cvec_set_exact");
+            check(ctx_dft->get_mtp_unroll_cache_size() == 1, "post_cvec_set_size_1");
+            check(ctx_dft->get_mtp_unroll_cache_hits() == hits_cvec0, "post_cvec_set_no_hit");
+            check(model.unroll_builds == builds_cvec0 + 1, "post_cvec_set_rebuilt");
+
+            check(ctx_dft->set_adapter_cvec(nullptr, 0, (int32_t) model.hparams.n_embd, 0, 1), "cvec_clear_ok");
+            check(run_unroll_round(*ctx_dft, { 0 }, { 1 }, n_steps, (llama_pos) prior, 21, toks), "post_cvec_clear_ok");
+            check(toks == ref_outputs[1], "post_cvec_clear_exact");
+            check(ctx_dft->get_mtp_unroll_cache_size() == 1, "post_cvec_clear_size_1");
+            check(model.unroll_builds == builds_cvec0 + 2, "post_cvec_clear_rebuilt");
+        }
+
+        ctx_dft.reset();
+        ctx_src.reset();
+    }
+
+    // 3. Standalone draft context (not sharing parent compute buffers) clean lifecycle teardown.
+    {
+        dummy_qwen4_mtp_model model(mparams);
+        std::unique_ptr<llama_context> ctx_src, ctx_dft;
+        check(make_ctx_pair(model, false, ctx_src, ctx_dft), "make_ctx_pair_standalone");
+        check(seed_seq(*ctx_dft, 0, prior), "seed_seq_standalone");
+        for (size_t i = 0; i < keep_seq.size(); ++i) {
+            std::vector<llama_token> toks;
+            check(run_unroll_round(*ctx_dft, { 0 }, { keep_seq[i] }, n_steps,
+                    (llama_pos) prior, (llama_token) (20 + i), toks), "standalone_round_ok");
+            check(toks == ref_outputs[i], "standalone_bit_exact");
+        }
+        check(ctx_dft->get_mtp_unroll_cache_hits() == 4, "standalone_hits_4");
+        check(ctx_dft->get_mtp_unroll_cache_misses() == 4, "standalone_misses_4");
+        check(model.norm_pin_checks > 0 && model.norm_pin_mismatches == 0, "standalone_norm_pins_ok");
+        ctx_dft.reset();
+        ctx_src.reset();
+    }
+
+    // 4. Graph exceeding draft_max_nodes hash capacity (>2053 nodes+leafs) triggers ggml_backend_sched_fit_graph.
+    {
+        dummy_qwen4_mtp_model model(mparams, /* big_graph_cap */ true);
+        model.extra_chain_ops = 2200;
+        std::unique_ptr<llama_context> ctx_src, ctx_dft;
+        check(make_ctx_pair(model, true, ctx_src, ctx_dft), "make_ctx_pair_fit_graph");
+        check(seed_seq(*ctx_dft, 0, prior), "seed_seq_fit_graph");
+
+        std::vector<llama_token> toks0, toks1;
+        check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 20, toks0), "fit_graph_miss_ok");
+        check(model.last_unroll_nodes > 2053, "fit_graph_exceeds_2053");
+        check(toks0 == ref_outputs[0], "fit_graph_miss_exact");
+        check(ctx_dft->get_mtp_unroll_cache_misses() == 1, "fit_graph_misses_1");
+
+        check(run_unroll_round(*ctx_dft, { 0 }, { 0 }, n_steps, (llama_pos) prior, 20, toks1), "fit_graph_hit_ok");
+        check(toks1 == ref_outputs[0], "fit_graph_hit_exact");
+        check(ctx_dft->get_mtp_unroll_cache_hits() == 1, "fit_graph_hits_1");
+        check(model.unroll_builds == 1, "fit_graph_single_build");
+        check(model.norm_pin_checks > 0 && model.norm_pin_mismatches == 0, "fit_graph_norm_pins_ok");
+
+        ctx_dft.reset();
+        ctx_src.reset();
+    }
+
+    // Print exact compiled structural byte footprint per slot for draft_max_nodes = 1536.
+    const size_t draft_max_nodes = 1536;
+    const size_t max_split_inputs = 30;
+    const size_t nodes_size = draft_max_nodes + draft_max_nodes * max_split_inputs * 2;
+    const size_t ctx_buf = draft_max_nodes * max_split_inputs * 2 * sizeof(ggml_tensor)
+            + ggml_graph_overhead_custom(draft_max_nodes, false);
+    const size_t ids_buf = 4 * nodes_size * sizeof(int);
+    const size_t res_meta_1536 = ggml_tensor_overhead() * draft_max_nodes
+            + ggml_graph_overhead_custom(draft_max_nodes, false);
+    printf("footprint(draft_max_nodes=%zu): sizeof(ggml_tensor)=%zu ctx_buf=%zu ids_buf=%zu res_meta_1536=%zu slot_approx=%.2f MiB x4=%.2f MiB\n",
+            draft_max_nodes, sizeof(ggml_tensor), ctx_buf, ids_buf, res_meta_1536,
+            (ctx_buf + ids_buf + res_meta_1536) / (1024.0 * 1024.0),
+            4.0 * (ctx_buf + ids_buf + res_meta_1536) / (1024.0 * 1024.0));
+
+    printf("test-mtp-unroll-cache: %d failures\n", g_fails);
+    return g_fails == 0 ? 0 : 1;
+}
