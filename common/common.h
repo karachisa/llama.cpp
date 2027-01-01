@@ -356,6 +356,8 @@ struct common_params_speculative_draft {
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
+    bool adaptive = false; // adapt per-round draft depth during solo decoding (opt-in)
+
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
     common_params_model mparams;

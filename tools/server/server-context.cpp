@@ -334,6 +334,71 @@ struct server_batch {
     }
 };
 
+enum server_spec_adapt_policy {
+    SERVER_SPEC_ADAPT_34,
+    SERVER_SPEC_ADAPT_234,
+    SERVER_SPEC_ADAPT_34_S2,
+};
+
+static const char * server_spec_adapt_policy_name(server_spec_adapt_policy policy) {
+    switch (policy) {
+        case SERVER_SPEC_ADAPT_34:    return "34";
+        case SERVER_SPEC_ADAPT_234:   return "234";
+        case SERVER_SPEC_ADAPT_34_S2: return "34_s2";
+    }
+    return "34";
+}
+
+static server_spec_adapt_policy server_spec_adapt_policy_from_env() {
+    const char * env = getenv("LLAMA_SPEC_ADAPT_POLICY");
+    if (!env || env[0] == '\0' || strcmp(env, "34") == 0) {
+        return SERVER_SPEC_ADAPT_34;
+    }
+    if (strcmp(env, "234") == 0) {
+        return SERVER_SPEC_ADAPT_234;
+    }
+    if (strcmp(env, "34_s2") == 0) {
+        return SERVER_SPEC_ADAPT_34_S2;
+    }
+    SRV_WRN("unknown LLAMA_SPEC_ADAPT_POLICY='%s', defaulting to '34'\n", env);
+    return SERVER_SPEC_ADAPT_34;
+}
+
+static int32_t server_spec_adapt_depth(
+        server_spec_adapt_policy policy,
+        int32_t configured_n_max,
+        size_t prev_drafted,
+        size_t prev_accepted,
+        uint32_t full_hit_streak) {
+    if (configured_n_max <= 0) {
+        return 0;
+    }
+    const int32_t base = std::min<int32_t>(3, configured_n_max);
+    const int32_t high = std::min<int32_t>(4, configured_n_max);
+    const int32_t low  = std::min<int32_t>(2, configured_n_max);
+    switch (policy) {
+        case SERVER_SPEC_ADAPT_34:
+            if (prev_accepted == prev_drafted && prev_drafted >= 3) {
+                return high;
+            }
+            return base;
+        case SERVER_SPEC_ADAPT_234:
+            if (prev_accepted == 0 && prev_drafted > 0) {
+                return low;
+            }
+            if (prev_accepted == prev_drafted && prev_drafted >= 3) {
+                return high;
+            }
+            return base;
+        case SERVER_SPEC_ADAPT_34_S2:
+            if (full_hit_streak >= 2) {
+                return high;
+            }
+            return base;
+    }
+    return base;
+}
+
 struct server_slot {
     int id;
 
@@ -520,6 +585,21 @@ struct server_slot {
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
 
+    // adaptive speculative draft depth state (opt-in via --spec-draft-adaptive)
+    bool                     spec_adapt_enabled   = false;
+    server_spec_adapt_policy spec_adapt_policy    = SERVER_SPEC_ADAPT_34;
+    bool                     mtp_unroll_stats     = false;
+    size_t                   spec_prev_drafted    = 0;
+    size_t                   spec_prev_accepted   = 0;
+    uint32_t                 spec_full_hit_streak = 0;
+
+    // exact per-round / per-position speculative telemetry (logged when LLAMA_MTP_UNROLL_STATS=1)
+    uint64_t spec_verify_rounds            = 0;
+    uint64_t spec_prev_full_before_pos3    = 0;
+    uint64_t spec_pos3_acc_given_prev_full = 0;
+    std::vector<uint64_t> spec_proposed_per_pos;
+    std::vector<uint64_t> spec_accepted_exact_per_pos;
+
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
@@ -564,6 +644,14 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        spec_prev_drafted             = 0;
+        spec_prev_accepted            = 0;
+        spec_full_hit_streak          = 0;
+        spec_verify_rounds            = 0;
+        spec_prev_full_before_pos3    = 0;
+        spec_pos3_acc_given_prev_full = 0;
+        spec_proposed_per_pos.clear();
+        spec_accepted_exact_per_pos.clear();
 
         n_predict_max = -1;
 
@@ -940,6 +1028,32 @@ struct server_slot {
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+
+            if (mtp_unroll_stats && spec_verify_rounds > 0) {
+                std::string proposed_str;
+                std::string accepted_str;
+                for (size_t i = 0; i < spec_proposed_per_pos.size(); ++i) {
+                    if (i > 0) {
+                        proposed_str += ", ";
+                        accepted_str += ", ";
+                    }
+                    proposed_str += string_format("%llu", (unsigned long long) spec_proposed_per_pos[i]);
+                    accepted_str += string_format("%llu", (unsigned long long) spec_accepted_exact_per_pos[i]);
+                }
+                const std::string cond_str = spec_prev_full_before_pos3 > 0
+                    ? string_format("%.3f", (double) spec_pos3_acc_given_prev_full / (double) spec_prev_full_before_pos3)
+                    : "n/a";
+                SLT_INF(*this,
+                        "  spec telemetry = n_verify_rounds=%llu proposed=[%s] accepted=[%s] P(pos3_acc|prev_full)=%s (%llu/%llu) adaptive=%d policy=%s\n",
+                        (unsigned long long) spec_verify_rounds,
+                        proposed_str.c_str(),
+                        accepted_str.c_str(),
+                        cond_str.c_str(),
+                        (unsigned long long) spec_pos3_acc_given_prev_full,
+                        (unsigned long long) spec_prev_full_before_pos3,
+                        spec_adapt_enabled ? 1 : 0,
+                        spec_adapt_enabled ? server_spec_adapt_policy_name(spec_adapt_policy) : "off");
+            }
         }
 
         common_speculative_print_stats(spec);
@@ -1217,6 +1331,10 @@ private:
     bool share_prompt_exact = false;
 
     common_speculative_ptr spec;
+
+    bool                     spec_adapt_enabled = false;
+    server_spec_adapt_policy spec_adapt_policy  = SERVER_SPEC_ADAPT_34;
+    bool                     mtp_unroll_stats   = false;
 
     bool add_bos_token = true;
 
@@ -1668,6 +1786,19 @@ private:
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+            const char * env_stats = getenv("LLAMA_MTP_UNROLL_STATS");
+            mtp_unroll_stats = env_stats != nullptr && atoi(env_stats) != 0;
+            spec_adapt_enabled = params_base.speculative.draft.adaptive;
+            if (spec_adapt_enabled) {
+                spec_adapt_policy = server_spec_adapt_policy_from_env();
+                const int32_t configured_n_max = std::min<int32_t>(
+                        std::max<int32_t>(0, params_base.speculative.draft.n_max),
+                        std::max<int32_t>(0, common_speculative_n_max(spec.get())));
+                SRV_INF("adaptive speculative draft depth enabled: policy=%s, configured_n_max=%d, dual_slot_cap=%d\n",
+                        server_spec_adapt_policy_name(spec_adapt_policy),
+                        configured_n_max,
+                        std::min<int32_t>(configured_n_max, 3));
+            }
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -1732,6 +1863,9 @@ private:
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
+            slot.spec_adapt_enabled = spec_adapt_enabled;
+            slot.spec_adapt_policy  = spec_adapt_policy;
+            slot.mtp_unroll_stats   = mtp_unroll_stats;
             slot.n_ctx   = n_ctx_slot();
 
             slot.mctx                   = mctx;
@@ -4358,6 +4492,34 @@ private:
             }
         });
 
+        // decide adaptive draft depth AFTER collecting ALL active generating/drafting slots
+        if (spec && spec_adapt_enabled && !drafting.empty()) {
+            const int32_t configured_n_max = std::min<int32_t>(
+                    std::max<int32_t>(0, params_base.speculative.draft.n_max),
+                    std::max<int32_t>(0, common_speculative_n_max(spec.get())));
+            const size_t n_active_slots = generating.size();
+            const int32_t dual_cap = std::min<int32_t>(configured_n_max, 3);
+            for (server_slot * slot : drafting) {
+                auto & dp = common_speculative_get_draft_params(spec.get(), slot->id);
+                int32_t limit = configured_n_max;
+                if (n_active_slots > 1) {
+                    // uniform multi-slot cap avoids T=10 cliff and unequal n_steps fallback
+                    limit = dual_cap;
+                } else {
+                    limit = server_spec_adapt_depth(
+                            spec_adapt_policy,
+                            configured_n_max,
+                            slot->spec_prev_drafted,
+                            slot->spec_prev_accepted,
+                            slot->spec_full_hit_streak);
+                }
+                dp.n_max = std::min<int32_t>(dp.n_max, limit);
+                if (dp.n_max <= 0) {
+                    dp.drafting = false;
+                }
+            }
+        }
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
@@ -5601,8 +5763,9 @@ private:
 
             const auto ids = std::move(slot.spec_draft);
 
+            const bool was_replay = slot.spec_is_replay;
             size_t n_accepted = ids.size() - 1;
-            if (slot.spec_is_replay && n_accepted > 0) {
+            if (was_replay && n_accepted > 0) {
                 n_accepted--;
             }
             slot.spec_is_replay = false;
@@ -5619,6 +5782,37 @@ private:
             }
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
+            }
+
+            if (!was_replay) {
+                slot.spec_verify_rounds += 1;
+                const size_t n_pos_cap = std::max<size_t>(
+                        (size_t) std::max<int32_t>(0, common_speculative_n_max(spec.get())),
+                        n_draft);
+                if (slot.spec_proposed_per_pos.size() < n_pos_cap) {
+                    slot.spec_proposed_per_pos.resize(n_pos_cap, 0);
+                    slot.spec_accepted_exact_per_pos.resize(n_pos_cap, 0);
+                }
+                for (size_t i = 0; i < n_draft; ++i) {
+                    slot.spec_proposed_per_pos[i] += 1;
+                    if (i < n_accepted) {
+                        slot.spec_accepted_exact_per_pos[i] += 1;
+                    }
+                }
+                if (n_draft >= 4 && n_accepted >= 3) {
+                    slot.spec_prev_full_before_pos3 += 1;
+                    if (n_accepted >= 4) {
+                        slot.spec_pos3_acc_given_prev_full += 1;
+                    }
+                }
+
+                slot.spec_prev_drafted  = n_draft;
+                slot.spec_prev_accepted = n_accepted;
+                if (n_accepted == n_draft && n_draft >= 3) {
+                    slot.spec_full_hit_streak += 1;
+                } else {
+                    slot.spec_full_hit_streak = 0;
+                }
             }
 
             // add accepted tokens to the prompt
