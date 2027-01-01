@@ -3815,7 +3815,7 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
 
 // ---- structural fusion and chunk boundary cache ---------------------------
 
-static constexpr int GGML_METAL_FUSION_CACHE_MAX_ENTRIES = 8;
+static constexpr int GGML_METAL_FUSION_CACHE_MAX_ENTRIES = 24;
 
 struct ggml_metal_fusion_cache_node {
     int16_t fusion_idx; // -2 = uncomputed, -1 = no structural match, >= 0 = index in ggml_metal_fusions
