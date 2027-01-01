@@ -628,7 +628,8 @@ struct server_slot {
                 spec_accepted_exact_per_pos[i] += 1;
             }
         }
-        if (n_draft >= 4 && n_accepted >= 3) {
+        const bool prev_full = (spec_prev_drafted >= 3 && spec_prev_accepted == spec_prev_drafted);
+        if (n_draft >= 4 && prev_full) {
             spec_prev_full_before_pos3 += 1;
             if (n_accepted >= 4) {
                 spec_pos3_acc_given_prev_full += 1;

@@ -1316,6 +1316,49 @@ int main() {
                 check(ctx_src->get_verify_graph_cache_misses() == misses_b, "vcache_embd_bypass_misses");
             }
 
+            // 5g2. Backend samplers bypass verify_graph_cache so per-graph sampler bindings stay isolated.
+            {
+                auto run_sampler_decode = [](llama_context & ctx, llama_seq_id seq_id, llama_pos pos0,
+                        uint32_t n_tok, llama_token tok_base, llama_token & out_tok) -> bool {
+                    llama_memory_t mem = ctx.get_memory();
+                    llama_batch_ext batch(n_tok, 0, 0, (llama_seq_id) ctx.n_seq_max(), mem, 64, 1);
+                    for (uint32_t i = 0; i < n_tok; ++i) {
+                        const int32_t idx = batch.add_token(seq_id);
+                        batch.set_token_id(idx, (llama_token) ((tok_base + i) % 64));
+                        llama_pos pos[4] = { pos0 + (llama_pos) i, 0, 0, 0 };
+                        batch.set_token_pos(idx, pos);
+                        batch.set_output(idx, i + 1 == n_tok);
+                    }
+                    if (ctx.decode(batch) != 0) {
+                        return false;
+                    }
+                    ctx.synchronize();
+                    out_tok = llama_get_sampled_token_ith(&ctx, -1);
+                    return mem->seq_rm(seq_id, pos0, -1);
+                };
+
+                llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                llama_sampler_chain_add(chain, llama_sampler_init_dist(42));
+                const bool attached = ctx_src->set_sampler(0, chain);
+                check(attached, "vcache_sampler_attach_ok");
+                const int32_t hits_b   = ctx_src->get_verify_graph_cache_hits();
+                const int32_t misses_b = ctx_src->get_verify_graph_cache_misses();
+                const int64_t n_vocab  = model.vocab.n_tokens();
+                llama_token tok0 = LLAMA_TOKEN_NULL;
+                llama_token tok1 = LLAMA_TOKEN_NULL;
+                check(run_sampler_decode(*ctx_src, 0, (llama_pos) prior, 3, 10, tok0), "vcache_sampler_bypass_t3");
+                check(tok0 >= 0 && (int64_t) tok0 < n_vocab, "vcache_sampler_tok0_valid");
+                check(run_sampler_decode(*ctx_src, 0, (llama_pos) prior, 3, 13, tok1), "vcache_sampler_bypass_t3_repeat");
+                check(tok1 >= 0 && (int64_t) tok1 < n_vocab, "vcache_sampler_tok1_valid");
+                check(ctx_src->get_verify_graph_cache_hits() == hits_b, "vcache_sampler_bypass_hits");
+                check(ctx_src->get_verify_graph_cache_misses() == misses_b, "vcache_sampler_bypass_misses");
+                check(ctx_src->set_sampler(0, nullptr), "vcache_sampler_detach_ok");
+                llama_sampler_free(chain);
+                std::vector<float> logits;
+                check(run_verify_decode(*ctx_src, 0, (llama_pos) prior, 3, 10, true, logits), "vcache_post_sampler_t3");
+                check(logits == ref_logits[0], "vcache_post_sampler_t3_exact");
+            }
+
             // 5h. Multi-ubatch decode() and pipelined async cross-scheduler switches must not flush perf counters early.
             {
                 llama_context_params p_multi = llama_context_default_params();
