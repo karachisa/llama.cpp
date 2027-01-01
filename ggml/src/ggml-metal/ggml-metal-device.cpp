@@ -1420,10 +1420,48 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
 
 // the pipeline for the tiling, with fewer simdgroups when the device cannot run that many threads
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add) {
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
     ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
 
+    // ordinary Q8_0 (rt == 1) tiling overrides:
+    // - short-K mid-M (e.g. 512x2048): override both nsg and nt = 1 to raise GPU occupancy
+    // - long-K wide-M (e.g. 4096x2048): widen nt to 4 (8 KiB smem) to halve src1 reads
+    if (op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32 && tiling.rt == 1) {
+        const int64_t ne00    = op->src[0]->ne[0];
+        const int64_t ne01    = op->src[0]->ne[1];
+        const int64_t k_step  = ggml_metal_mul_mv_mma_k_step(GGML_TYPE_Q8_0, 1);
+        const int64_t n_steps = (k_step > 0 && ne00 % k_step == 0) ? ne00 / k_step : 0;
+
+        ggml_metal_mma_tiling custom = tiling;
+        bool use_custom = false;
+
+        if (ne01 >= 1024 && ne01 <= 2048 && n_steps >= 8 && n_steps <= 16) {
+            custom.nsg = ggml_metal_halve_to_limit(GGML_METAL_MMA_NSG_MID_ROWS, n_steps);
+            custom.nt  = 1;
+            use_custom = (custom.nsg != tiling.nsg || custom.nt != tiling.nt);
+        } else if (tiling.nsg == 8 && ne01 >= 2048 && n_steps >= 96 && tiling.nt < GGML_METAL_MMA_NT_MAX) {
+            custom.nt  = GGML_METAL_MMA_NT_MAX;
+            use_custom = true;
+        }
+
+        if (use_custom) {
+            const size_t custom_smem = ggml_metal_mul_mv_mma_smem(custom.nsg, custom.nt, custom.rt, false);
+            if (custom_smem <= props_dev->max_theadgroup_memory_size) {
+                auto custom_pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, custom.nsg, custom.nt, custom.rt, add);
+                if (custom_pipeline.pipeline != nullptr &&
+                    ggml_metal_pipeline_thread_execution_width(custom_pipeline) == 32 &&
+                    ggml_metal_pipeline_max_theads_per_threadgroup(custom_pipeline) >= custom.nsg*32 &&
+                    custom_pipeline.smem <= props_dev->max_theadgroup_memory_size) {
+                    return custom_pipeline;
+                }
+            }
+        }
+    }
+
     auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add);
-    while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg*32) {
+    while (pipeline.pipeline != nullptr && tiling.nsg > 1 &&
+           (ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg*32 ||
+            pipeline.smem > props_dev->max_theadgroup_memory_size)) {
         tiling.nsg /= 2;
         pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add);
     }
@@ -2125,8 +2163,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                const int nb = ne00 / 32;
-                if (nb <= 16 || ne01 >= 512) {
+                const int nb      = ne00 / 32;
+                const int max_nsg = std::max(1, nb / 8);
+                // large K (ne00 >= 2048, max_nsg >= 8) with ne01 <= 512 underfills wide GPUs with
+                // 4-row sgr (<= 128 SGs total); split K across up to 8 simdgroups with nr0 = 2
+                const bool use_split_k_8 = (ne01 <= 512 && max_nsg >= 8);
+                if (!use_split_k_8 && (nb <= 16 || ne01 >= 512)) {
                     // independent simdgroups, each owning 4 rows: zero threadgroup memory and zero barriers
                     suffix = "_sgr";
                     suffix_id = 3;
@@ -2135,8 +2177,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     smem = 0;
                 } else {
                     // small ne01 with large K: split K across simdgroups to fill all GPU cores
-                    const int max_nsg = std::max(1, nb / 8);
-                    nsg = (ne01 <= 384 && max_nsg >= 8) ? 8 : std::min(N_SG_Q8_0, max_nsg);
+                    nsg = use_split_k_8 ? std::min(8, max_nsg) : std::min(N_SG_Q8_0, max_nsg);
                     nr0 = N_R0_Q8_0;
                     smem = nsg > 1 ? 32*sizeof(float)*nr0 : 0;
                 }

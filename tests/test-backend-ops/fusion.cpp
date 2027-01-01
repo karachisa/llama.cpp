@@ -5462,6 +5462,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_add(type_a, 2048, n, 2048, MUL_MAT_ADD_B_INPLACE));
         }
     }
+    // Q8_0 MMA custom tiling (nsg=16,nt=1 and nsg=8,nt=4) with MUL_MAT_ADD fusion and odd rows
+    for (int64_t n : {2, 3, 4, 8, 9}) {
+        for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 2048, n,  512, mode));
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 2047, n,  512, mode));
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 2048, n, 4096, mode));
+            test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 2049, n, 4096, mode));
+        }
+    }
     // fusable ops after a mat-vec: every kind, with full and broadcast operands
     for (int64_t n : {1, 3, 5}) {
         for (bool broadcast : {false, true}) {

@@ -3975,9 +3975,19 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
 
-    // the MMA store adds the residual when the table fuses the ADD after this mat-mul
-    const int  n_fuse   = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ADD);
-    const bool fuse_add = n_fuse > 1;
+    // the MMA store adds the residual when the table fuses the ADD after this mat-mul;
+    // validate pipeline acquisition before committing the fusion count
+    int n_fuse = 1;
+    const ggml_metal_fusion * fusion = nullptr;
+    if (ctx->use_fusion()) {
+        const ggml_metal_fusion * cand = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+        if (cand != nullptr && ggml_metal_fusion_get_id(cand) == GGML_METAL_FUSION_MUL_MAT_ADD) {
+            fusion = cand;
+        } else {
+            n_fuse = 1;
+        }
+    }
+    bool fuse_add = (fusion != nullptr && n_fuse > 1);
 
     const ggml_tensor * dst = op;
     const ggml_tensor * res = dst;
@@ -3989,6 +3999,20 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     }
 
     auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, fuse_add);
+    if (fuse_add && !pipeline.pipeline) {
+        fuse_add = false;
+        n_fuse   = 1;
+        dst      = op;
+        res      = dst;
+        pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, false);
+    }
+
+    if (fuse_add) {
+        ctx->count_fusions(fusion);
+        if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+            GGML_LOG_DEBUG("%s: fuse: %s to %s, %d nodes\n", __func__, ggml_op_name(ctx->node(idx)->op), ggml_op_name(ctx->node(idx + n_fuse - 1)->op), n_fuse);
+        }
+    }
 
     ggml_metal_kargs_mul_mv_ext args = {
         /*.ne00  =*/ ne00,

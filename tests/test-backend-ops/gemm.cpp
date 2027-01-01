@@ -2165,6 +2165,43 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // Q8_0 MMA/MV selection coverage: 512x2048, 2048x512, 4096x2048 and odd/tile boundary neighbors
+    for (int64_t n : {1, 2, 3, 4, 8, 9, 16}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n,  512, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_exact_bounds(GGML_TYPE_Q8_0, GGML_TYPE_F32, 511, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_exact_bounds(GGML_TYPE_Q8_0, GGML_TYPE_F32, 513, n, 2048));
+    }
+    for (int64_t k : {256, 480, 512, 544}) {
+        for (int64_t m : {2047, 2049}) {
+            for (int64_t n : {1, 3, 8}) {
+                test_cases.emplace_back(new test_mul_mat_exact_bounds(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k));
+            }
+        }
+        if (k != 512) {
+            for (int64_t n : {2, 3, 8}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+    for (int64_t m : {1023, 1024}) {
+        test_cases.emplace_back(new test_mul_mat_exact_bounds(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 3, 512));
+    }
+    for (int64_t m : {511, 512, 513}) {
+        for (int64_t n : {1, 3}) {
+            test_cases.emplace_back(new test_mul_mat_exact_bounds(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, 4096));
+        }
+    }
+    for (int64_t m : {2047, 2049}) {
+        for (int64_t n : {1, 2, 3, 8}) {
+            test_cases.emplace_back(new test_mul_mat_exact_bounds(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, 4096));
+        }
+    }
+    for (int64_t n : {1, 2, 3, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 2048, {1, 1}, {1, 1}));
+    }
+
 
     for (ggml_type type_a : base_types) {
         for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
